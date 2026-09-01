@@ -3092,3 +3092,33 @@ Verified, windowless:
 Dist rebuilt end to end with the adopted toolchain (make-dist clean,
 1.0G). The Roast UI lifecycle (check-ide's window half) also needs a
 human; not attempted.
+
+## 2026-09-01 — Closeout: parity-base 14f04041
+
+The adoption is complete. tools/parity-base.txt now names 14f04041 and
+check-parity.sh is green against it — including the surfaces that were
+transiently ahead during V4/V5 (typed.mojo byte-identical, the nine new
+s5-cocoakb tests all present upstream).
+
+Final state of every gate, this tree, this machine:
+
+- check-parity.sh: OK against 14f04041
+- run-cocoa-checks.sh: 39 passed / 0 failed / 0 not ported
+- parser lit suite: 356 passed / 0 failed (8 *_vega unresolved by design)
+- GPU suite: barrier/sum/prefix/arch/overload-symbols PASS; collectives
+  held 20/20 at V2; capture-abi probes two_caps/agg_caps/tile_caps PASS
+  (pack_struct red, as upstream's is at this base)
+- matmul 1024³ ~0.81 ms / ~2650 GFLOP/s — baseline noise throughout
+- lifetime_stress clean under the Metal validation layer
+
+Still red, both pre-existing and diagnosed, neither owned by the range:
+test_amd_format (a host formatting function swept into device
+compilation; the generic-deref rule correctly refuses it) and
+air_perf/fma_peak_bench (Apple's SC compiler rejects the emitted AIR
+with "call to an undefined label" — distinct from the convergent-barrier
+work already in-tree). Human-at-keyboard remainders: the live DAP stop
+assertions and the Roast window lifecycle, both gated by macOS dialogs
+by design.
+
+Adoption commits: abedb34b (V0 baseline), a4e717d7 (V1), 77814b0f
+(V2), 91c4c7da (V3), caa71a1c (V4), db5632e6 (V5), 39f831dd (V6).
