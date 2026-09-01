@@ -15,10 +15,16 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorOr.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <map>
 #include <sqlite3.h>
+#include <vector>
 
 using namespace llvm;
 
@@ -351,11 +357,33 @@ COCOAKB_INIT_QUERIES(
 #undef COCOAKB_INIT_QUERIES
 #undef COCOAKB_INIT_STATEMENT
 
+// A PROPERTY WRITE, sprint P3: `win.title = x` means setTitle:, found the
+// same way everything else here is found -- the selector is assembled from
+// the name in SQL ('set' + the name with its first letter capitalised + ':')
+// and its existence on the class or a superclass settles the write at
+// compile time. A miss is an ERROR, not an empty answer: a property with no
+// setter is read-only, and the caller should hear that as a sentence naming
+// the class and the property.
+#define COCOAKB_SETTER_CTE(expr, table)                                         \
+  "WITH RECURSIVE chain(c, depth) AS ("                                         \
+  "  SELECT ?1, 0"                                                             \
+  "  UNION ALL"                                                                \
+  "  SELECT rc.superclass, chain.depth + 1 FROM rt_classes rc, chain"           \
+  "    WHERE rc.name = chain.c AND rc.superclass IS NOT NULL)"                  \
+  " SELECT " expr " FROM chain JOIN " table " m"                                \
+  "   ON m.class = chain.c"                                                    \
+  "  AND m.selector = ('set' || upper(substr(?2, 1, 1)) || substr(?2, 2)"       \
+  "                    || ':')"                                                 \
+  "  AND m.is_class = 0"                                                       \
+  " ORDER BY chain.depth LIMIT 1"
 
+constexpr StringRef kSetterForNameSQL =
+    COCOAKB_SETTER_CTE("m.selector", "rt_methods");
+#undef COCOAKB_SETTER_CTE
 
-// Same divergence as kMsgSendVariantSQL: upstream answers the constant because
-// arm64 has one send. Grouping by the CASE result means the majority reading
-// still wins, but among the three real variants rather than among one.
+// Same divergence as kMsgSendVariantSQL: upstream answers the constant
+// because arm64 has one send. Grouping by the CASE result means the majority
+// reading still wins, but among the three real variants rather than among one.
 constexpr StringRef kSelectorVariantSQL =
     "SELECT CASE WHEN ret_class = '?' OR arg_classes LIKE '%?%' THEN '?' "
     "ELSE msgsend END FROM method_abi_x64 WHERE selector = ?1 "
@@ -435,6 +463,8 @@ const CocoaKBQueryDef kCocoaQueries[] = {
     {"init_selector_for_parts_4", 5, kInitSelector4SQL},
     {"init_form_for_parts_5", 6, kInitForm5SQL},
     {"init_selector_for_parts_5", 6, kInitSelector5SQL},
+    // A property write: the setter a plain name means.
+    {"selector_for_setter", 2, kSetterForNameSQL},
     {"selector_variant", 1, kSelectorVariantSQL},
     {"selector_arg_classes", 1, kSelectorArgClassesSQL},
     {"selector_ret_class", 1, kSelectorRetClassSQL},
@@ -445,9 +475,192 @@ const CocoaKBQueryDef kCocoaQueries[] = {
     {"posix_arg_classes", 1, kPosixArgClassesSQL},
 };
 
+/// An Objective-C method type encoding reads: retval, total size, then
+/// (type, offset) pairs for self, _cmd, and each argument. Bridging only
+/// needs each argument's FIRST character -- '@' object, ':' SEL, 'B' bool,
+/// '{' struct, an integer width -- so that is all this collects: argument i
+/// (after self and _cmd) lands in bits 7*i of the answer, low argument
+/// first, so a comptime `(kinds >> (7*i)) & 127` in Mojo folds where any
+/// string operation would not. Braces and brackets nest ({CGRect={CGPoint=
+/// dd}{CGSize=dd}}); '^' prefixes a pointee type that belongs to the same
+/// argument. Arguments beyond eight do not fit and read as 0 (NUL): pass
+/// through unbridged, which is the safe default.
+/// Scan one @encode type starting at encoding[i], leaving i past it; braces
+/// and brackets nest ({CGRect={CGPoint=dd}{CGSize=dd}}), and '^' prefixes a
+/// pointee type that belongs to the same argument. Reports the type's first
+/// character. Recursive, so it is a function rather than a lambda -- an
+/// `auto` lambda cannot name itself.
+static bool scanEncodingType(StringRef encoding, size_t &i, char &first) {
+  if (i >= encoding.size())
+    return false;
+  first = encoding[i];
+  auto scanMatching = [&](char open, char close) -> bool {
+    size_t depth = 0;
+    while (i < encoding.size()) {
+      if (encoding[i] == open)
+        ++depth;
+      else if (encoding[i] == close && --depth == 0) {
+        ++i;
+        return true;
+      }
+      ++i;
+    }
+    return false;
+  };
+  if (first == '{')
+    return scanMatching('{', '}');
+  if (first == '[')
+    return scanMatching('[', ']');
+  ++i;
+  if (first == '^') {
+    char pointee = 0;
+    if (!scanEncodingType(encoding, i, pointee))
+      return false;
+  }
+  return true;
+}
+
+static int64_t parseArgKinds(StringRef encoding) {
+  size_t i = 0;
+  auto scanOffset = [&] {
+    while (i < encoding.size() && isDigit(encoding[i]))
+      ++i;
+  };
+
+  char first = 0;
+  if (!scanEncodingType(encoding, i, first)) // return type
+    return 0;
+  scanOffset(); // total size (or the return's offset -- same skip)
+
+  uint64_t kinds = 0;
+  int argIndex = 0; // counts self, _cmd, then the arguments
+  while (scanEncodingType(encoding, i, first)) {
+    scanOffset();
+    if (argIndex < 2) { // self, _cmd
+      ++argIndex;
+      continue;
+    }
+    int position = argIndex - 2;
+    if (position >= 8)
+      break;
+    kinds |= static_cast<uint64_t>(static_cast<unsigned char>(first))
+             << (7 * position);
+    ++argIndex;
+  }
+  return static_cast<int64_t>(kinds);
+}
+
+//===----------------------------------------------------------------------===//
+// SQL timing
+//
+// "Is the compiler slow because of the Cocoa database" is a question this
+// fork keeps having to answer with guesses. These timers move the answer into
+// the process that runs the queries: one clock read per query when the report
+// is off (MODULAR_COCOAKB_TIMING unset), one table on stderr at process exit
+// when it is on -- per query name, so the table attributes time across
+// components (parser bridging asks selector_for_name..., class resolution
+// asks class_framework, completion asks completeSelectors, ...).
+//===----------------------------------------------------------------------===//
+
+class QueryTimingCollector {
+public:
+  static QueryTimingCollector &get() {
+    static QueryTimingCollector instance;
+    return instance;
+  }
+
+  void record(StringRef what, uint64_t nanoseconds, uint64_t rowCount) {
+    if (!enabled)
+      return;
+    std::lock_guard<std::mutex> lock(mutex);
+    Row &row = table[what.str()];
+    ++row.count;
+    row.totalNs += nanoseconds;
+    row.maxNs = std::max(row.maxNs, nanoseconds);
+    row.rows += rowCount;
+  }
+
+  void dump() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (printed || table.empty())
+      return;
+    printed = true;
+
+    struct Line {
+      uint64_t totalNs, count, maxNs, rows;
+      std::string what;
+    };
+    std::vector<Line> lines;
+    uint64_t totalCount = 0, totalNs = 0;
+    for (const auto &[what, row] : table) {
+      lines.push_back({row.totalNs, row.count, row.maxNs, row.rows, what});
+      totalCount += row.count;
+      totalNs += row.totalNs;
+    }
+    std::sort(lines.begin(), lines.end(),
+              [](const Line &a, const Line &b) {
+                return a.totalNs > b.totalNs;
+              });
+
+    llvm::errs() << "== CocoaKB SQL: " << totalCount << " reads, "
+                 << llvm::format("%.1f", totalNs / 1e6) << " ms total ==\n"
+                 << "   count   total_ms     avg_us     max_ms      rows  read\n";
+    for (const Line &line : lines) {
+      double avgUs = double(line.totalNs) / double(line.count) / 1e3;
+      llvm::errs() << llvm::format("%8llu %10.1f %10.1f %10.1f %10llu  %s\n",
+                                   (unsigned long long)line.count,
+                                   line.totalNs / 1e6, avgUs,
+                                   line.maxNs / 1e6,
+                                   (unsigned long long)line.rows,
+                                   line.what.c_str());
+    }
+  }
+
+private:
+  QueryTimingCollector()
+      : enabled(getenv("MODULAR_COCOAKB_TIMING") != nullptr) {}
+  // The report prints from the destructor -- the collector is a static, so
+  // that is exit(), which is how the language server ends. No atexit
+  // registration: it would fire after the destructor has already destroyed
+  // the mutex this dump takes.
+  ~QueryTimingCollector() { dump(); }
+
+  struct Row {
+    uint64_t count = 0;
+    uint64_t totalNs = 0;
+    uint64_t maxNs = 0;
+    uint64_t rows = 0;
+  };
+  std::mutex mutex;
+  std::map<std::string, Row> table;
+  bool printed = false;
+  bool enabled = false;
+};
+
+/// Times one read for the report; the destructor records, so every return
+/// path in the timed function is covered.
+class ScopedQueryTimer {
+public:
+  explicit ScopedQueryTimer(StringRef what) : what(what) {}
+  ~ScopedQueryTimer() {
+    auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+    QueryTimingCollector::get().record(what, nanoseconds, /*rowCount=*/0);
+  }
+  ScopedQueryTimer(const ScopedQueryTimer &) = delete;
+  ScopedQueryTimer &operator=(const ScopedQueryTimer &) = delete;
+
+private:
+  StringRef what;
+  std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+};
+
 } // namespace
 
 llvm::Error CocoaKBDatabase::openLocked() {
+  ScopedQueryTimer timer("(open)");
   if (attempted)
     return openError.empty()
                ? llvm::Error::success()
@@ -527,6 +740,84 @@ CocoaKBDatabase::prepare(StringRef query, ArrayRef<StringRef> args) {
 llvm::Expected<int64_t> CocoaKBDatabase::queryInt(StringRef query,
                                                   ArrayRef<StringRef> args) {
   std::lock_guard<std::mutex> lock(mutex);
+  // Times the SQL, not the mutex wait: the clock starts with the lock held.
+  ScopedQueryTimer timer(query);
+
+  // Sprint P4: per-argument KIND characters for the keyword tiers, packed
+  // into one integer because an integer is what a comptime branch can
+  // decompose -- argument i's @encode first character sits in bits 7*i.
+  // Bridging needs to know an argument is an object ('@') rather than an
+  // integer or a struct, and the only place that character lives is the
+  // encoding string -- which cannot be parsed in Mojo (string surgery does
+  // not fold) and is misery in SQL. This file is where the fork already
+  // puts knowledge that must not live in Mojo, so the parser lives here:
+  // the same reasoning that put the selector assembly in SQLite.
+  StringRef argKindsSuffix;
+  if (query.starts_with("arg_kinds_for_parts_"))
+    argKindsSuffix = query.substr(strlen("arg_kinds_for_parts_"));
+  else if (query.starts_with("arg_kinds_for_init_parts_"))
+    argKindsSuffix = query.substr(strlen("arg_kinds_for_init_parts_"));
+  else if (query.starts_with("arg_kinds_for_name_"))
+    argKindsSuffix = query.substr(strlen("arg_kinds_for_name_"));
+  else if (query == "arg_kinds_for_setter") {
+    auto selector = queryStringLocked("selector_for_setter", args);
+    if (!selector)
+      return 0;
+    auto encoding = queryStringLocked(
+        "method_encoding", {args.front(), *selector, "0"});
+    if (!encoding)
+      return 0;
+    return parseArgKinds(*encoding);
+  }
+  if (!argKindsSuffix.empty()) {
+    // Which selector the labels (or the name) mean, then its encoding. The
+    // families take different arguments, and the name family's arity rides
+    // the query name exactly where selector_for_name expects its nargs
+    // operand.
+    SmallVector<StringRef, 9> selectorArgs;
+    SmallString<32> target;
+    bool isName = query.starts_with("arg_kinds_for_name_");
+    bool isInit = query.starts_with("arg_kinds_for_init_parts_");
+    if (isName) {
+      target.append("selector_for_name");
+      selectorArgs.append(args.begin(), args.end());
+      selectorArgs.push_back(argKindsSuffix);
+    } else {
+      if (isInit)
+        target.append("init_selector_for_parts_");
+      else
+        target.append("selector_for_parts_");
+      target.append(argKindsSuffix);
+      selectorArgs.append(args.begin(), args.end());
+    }
+
+    auto selector = queryStringLocked(target.str(), selectorArgs);
+    if (!selector)
+      return 0; // No selector: the caller's own assert reports the miss.
+    // The initialiser form decides the side: a factory selector is class
+    // side, an initWith... one is instance side. The name family states its
+    // side directly.
+    // The name family states its side as its last argument; the parts
+    // family carries it third (class, name, is_class, part...).
+    StringRef isClass = "0";
+    if (isName)
+      isClass = args.back();
+    else if (!isInit && args.size() >= 3)
+      isClass = args[2];
+    if (isInit) {
+      SmallString<32> formTarget("init_form_for_parts_");
+      formTarget.append(argKindsSuffix);
+      auto form = queryStringLocked(formTarget.str(), args);
+      if (form && *form == "1")
+        isClass = "1";
+    }
+    auto encoding = queryStringLocked(
+        "method_encoding", {args.front(), *selector, isClass});
+    if (!encoding)
+      return 0;
+    return parseArgKinds(*encoding);
+  }
+
   auto stmt = prepare(query, args);
   if (!stmt)
     return stmt.takeError();
@@ -548,9 +839,7 @@ llvm::Expected<int64_t> CocoaKBDatabase::queryInt(StringRef query,
 }
 
 llvm::Expected<std::string>
-CocoaKBDatabase::queryString(StringRef query, ArrayRef<StringRef> args) {
-  std::lock_guard<std::mutex> lock(mutex);
-
+CocoaKBDatabase::queryStringLocked(StringRef query, ArrayRef<StringRef> args) {
   // The reproducibility pin: a compiler whose semantics depend on a database
   // must be able to say WHICH database. Hashed lazily and cached, so tooling
   // can record the exact metadata revision a binary was built against.
@@ -589,6 +878,12 @@ CocoaKBDatabase::queryString(StringRef query, ArrayRef<StringRef> args) {
                      sqlite3_column_bytes(*stmt, 0));
 }
 
+llvm::Expected<std::string>
+CocoaKBDatabase::queryString(StringRef query, ArrayRef<StringRef> args) {
+  std::lock_guard<std::mutex> lock(mutex);
+  ScopedQueryTimer timer(query);
+  return queryStringLocked(query, args);
+}
 
 llvm::Error CocoaKBDatabase::availability() {
   std::lock_guard<std::mutex> lock(mutex);
@@ -605,6 +900,10 @@ CocoaKBDatabase::lookup(StringRef query, ArrayRef<StringRef> args) {
     return std::nullopt;
   }
   return *value;
+}
+
+void recordQueryTiming(StringRef what, uint64_t nanoseconds, uint64_t rows) {
+  QueryTimingCollector::get().record(what, nanoseconds, rows);
 }
 
 } // namespace M::KGEN::CocoaKB

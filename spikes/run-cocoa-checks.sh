@@ -87,7 +87,8 @@ echo
 echo "must be rejected at compile time:"
 for f in must_fail.mojo must_fail_argcount.mojo must_fail_fn_raises.mojo \
          must_fail_let_assign.mojo must_fail_kwarg_label.mojo \
-         must_fail_kwarg_init.mojo; do run_mustfail "$f"; done
+         must_fail_kwarg_init.mojo must_fail_kwarg_string.mojo \
+         must_fail_property_ro.mojo; do run_mustfail "$f"; done
 
 # Not in their runner, and the reason it is in ours: this fork exists to behave
 # like theirs, so a divergence is a test failure like any other.

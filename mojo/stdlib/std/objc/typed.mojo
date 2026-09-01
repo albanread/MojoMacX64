@@ -70,9 +70,28 @@ from std.sys._cocoakb import (
     cocoakb_p_init_selector_for_parts_4,
     cocoakb_p_init_form_for_parts_5,
     cocoakb_p_init_selector_for_parts_5,
+    cocoakb_p_arg_kinds_for_parts_1,
+    cocoakb_p_arg_kinds_for_parts_2,
+    cocoakb_p_arg_kinds_for_parts_3,
+    cocoakb_p_arg_kinds_for_parts_4,
+    cocoakb_p_arg_kinds_for_parts_5,
+    cocoakb_p_arg_kinds_for_init_parts_1,
+    cocoakb_p_arg_kinds_for_init_parts_2,
+    cocoakb_p_arg_kinds_for_init_parts_3,
+    cocoakb_p_arg_kinds_for_init_parts_4,
+    cocoakb_p_arg_kinds_for_init_parts_5,
+    cocoakb_p_arg_kinds_for_name_1,
+    cocoakb_p_arg_kinds_for_name_2,
+    cocoakb_p_arg_kinds_for_name_3,
+    cocoakb_p_arg_kinds_for_name_4,
+    cocoakb_p_arg_kinds_for_name_5,
+    cocoakb_p_arg_kinds_for_name_6,
+    cocoakb_p_selector_for_setter,
+    cocoakb_p_arg_kinds_for_setter,
 )
 from std.memory import OpaquePointer
 from .runtime import ObjCObject, ObjCClass, msg_send
+from .foundation import nsstring
 from .geometry import CGRect, CGPoint, CGSize, NSRange
 
 
@@ -134,6 +153,48 @@ comptime _Result[
 # selector is assembled in SQL (`name || ':' || part || ':' ...`), so a
 # mislabelled call answers _NOSUCH and becomes a sentence, not a symbolic
 # type. One alias per label count because the queries are keyed that way.
+
+
+@always_inline
+def __bridge_string(s: String) -> ObjCObject:
+    """The compiler's keyword hooks resolve THIS name, in THIS module's
+    scope, to bridge a String argument where the metadata says the selector
+    takes an object -- the bridging that comptime value narrowing blocks
+    inside a generic callee, done at the call site where the type is still
+    concrete (sprint P4's blocked half, unblocked; see the sprint notes).
+    It lives here rather than as a method on String because String's module
+    must not import std.objc, and under a dunder name because it is the
+    hooks' contract, like __call_kw_param__ itself -- not API."""
+    return nsstring(s)
+
+
+comptime _AT = 64  # '@' -- an object
+
+
+def _guard_str_arg[T: AnyType, kind: Int]():
+    """The safety half of bridging (sprint P4): a String argument is REFUSED
+    where the selector takes anything other than an object -- the difference
+    between a compile error and a crash inside the framework, met live by
+    sprint P2's probe (a String passed to buttonWithTitle:).
+
+    The bridging half -- converting the String where the selector DOES take
+    an object -- is blocked at the language level and recorded in the sprint
+    notes: a comptime `if T == String` does not narrow the value, and
+    overload selection cannot cross a symbolic boundary, so a String still
+    crosses by hand as `nsstring(s).ptr()`."""
+    comptime if T == String:
+        comptime if kind == _AT:
+            comptime assert False, (
+                "a String argument must be wrapped as nsstring(s).ptr()"
+                " -- automatic bridging is designed but blocked on comptime"
+                " value narrowing; see the sprint P4 notes"
+            )
+        else:
+            comptime assert False, (
+                "a String argument was given where the selector takes"
+                " something other than an object; pass an object or the"
+                " type the selector declares"
+            )
 
 
 comptime _KindP1[
@@ -318,6 +379,8 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType
     ](self, a0: T0) -> _Result[Self.cls, Self.name, "0", "1"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "0", "1"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_1[Self.cls, Self.name, "0"]
+        _guard_str_arg[T0, kinds & 127]()
         comptime assert _Kind[Self.cls, Self.name, "0", "1"] != _NOSUCH, (
             "no such method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -336,6 +399,9 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType
     ](self, a0: T0, a1: T1) -> _Result[Self.cls, Self.name, "0", "2"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "0", "2"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_2[Self.cls, Self.name, "0"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "0", "2"] != _NOSUCH, (
             "no such method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -354,6 +420,10 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType
     ](self, a0: T0, a1: T1, a2: T2) -> _Result[Self.cls, Self.name, "0", "3"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "0", "3"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_3[Self.cls, Self.name, "0"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "0", "3"] != _NOSUCH, (
             "no such method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -372,6 +442,11 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType, T3: AnyType
     ](self, a0: T0, a1: T1, a2: T2, a3: T3) -> _Result[Self.cls, Self.name, "0", "4"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "0", "4"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_4[Self.cls, Self.name, "0"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "0", "4"] != _NOSUCH, (
             "no such method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -390,6 +465,12 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType, T3: AnyType, T4: AnyType
     ](self, a0: T0, a1: T1, a2: T2, a3: T3, a4: T4) -> _Result[Self.cls, Self.name, "0", "5"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "0", "5"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_5[Self.cls, Self.name, "0"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "0", "5"] != _NOSUCH, (
             "no such method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -418,6 +499,9 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_1[
             Self.cls, Self.name, "0", p1
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_1[Self.cls, Self.name, "0", p1]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
         comptime assert _KindP1[Self.cls, Self.name, "0", p1] != _NOSUCH, (
             "no such method on this class with these keyword labels: the"
             " selector they build is not one the SDK records. Check each"
@@ -441,6 +525,10 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_2[
             Self.cls, Self.name, "0", p1, p2
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_2[Self.cls, Self.name, "0", p1, p2]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
         comptime assert _KindP2[Self.cls, Self.name, "0", p1, p2] != _NOSUCH, (
             "no such method on this class with these keyword labels: the"
             " selector they build is not one the SDK records. Check each"
@@ -464,6 +552,11 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_3[
             Self.cls, Self.name, "0", p1, p2, p3
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_3[Self.cls, Self.name, "0", p1, p2, p3]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
         comptime assert _KindP3[Self.cls, Self.name, "0", p1, p2, p3] != _NOSUCH, (
             "no such method on this class with these keyword labels: the"
             " selector they build is not one the SDK records. Check each"
@@ -488,6 +581,12 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_4[
             Self.cls, Self.name, "0", p1, p2, p3, p4
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_4[Self.cls, Self.name, "0", p1, p2, p3, p4]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
         comptime assert _KindP4[Self.cls, Self.name, "0", p1, p2, p3, p4] != _NOSUCH, (
             "no such method on this class with these keyword labels: the"
             " selector they build is not one the SDK records. Check each"
@@ -514,6 +613,13 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_5[
             Self.cls, Self.name, "0", p1, p2, p3, p4, p5
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_5[Self.cls, Self.name, "1", p1, p2, p3, p4, p5]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
+        _guard_str_arg[T5, (kinds >> 35) & 127]()
         comptime assert _KindP5[Self.cls, Self.name, "0", p1, p2, p3, p4, p5] != _NOSUCH, (
             "no such method on this class with these keyword labels: the"
             " selector they build is not one the SDK records. Check each"
@@ -534,6 +640,13 @@ struct Bound[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType, T3: AnyType, T4: AnyType, T5: AnyType
     ](self, a0: T0, a1: T1, a2: T2, a3: T3, a4: T4, a5: T5) -> _Result[Self.cls, Self.name, "0", "6"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "0", "6"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_6[Self.cls, Self.name, "0"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
+        _guard_str_arg[T5, (kinds >> 35) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "0", "6"] != _NOSUCH, (
             "no such method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -581,6 +694,8 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType
     ](self, a0: T0) -> _Result[Self.cls, Self.name, "1", "1"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "1", "1"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_1[Self.cls, Self.name, "1"]
+        _guard_str_arg[T0, kinds & 127]()
         comptime assert _Kind[Self.cls, Self.name, "1", "1"] != _NOSUCH, (
             "no such CLASS method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -599,6 +714,9 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType
     ](self, a0: T0, a1: T1) -> _Result[Self.cls, Self.name, "1", "2"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "1", "2"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_2[Self.cls, Self.name, "1"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "1", "2"] != _NOSUCH, (
             "no such CLASS method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -617,6 +735,10 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType
     ](self, a0: T0, a1: T1, a2: T2) -> _Result[Self.cls, Self.name, "1", "3"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "1", "3"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_3[Self.cls, Self.name, "1"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "1", "3"] != _NOSUCH, (
             "no such CLASS method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -635,6 +757,11 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType, T3: AnyType
     ](self, a0: T0, a1: T1, a2: T2, a3: T3) -> _Result[Self.cls, Self.name, "1", "4"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "1", "4"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_4[Self.cls, Self.name, "1"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "1", "4"] != _NOSUCH, (
             "no such CLASS method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -653,6 +780,12 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType, T3: AnyType, T4: AnyType
     ](self, a0: T0, a1: T1, a2: T2, a3: T3, a4: T4) -> _Result[Self.cls, Self.name, "1", "5"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "1", "5"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_5[Self.cls, Self.name, "1"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "1", "5"] != _NOSUCH, (
             "no such CLASS method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -671,6 +804,13 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType, T3: AnyType, T4: AnyType, T5: AnyType
     ](self, a0: T0, a1: T1, a2: T2, a3: T3, a4: T4, a5: T5) -> _Result[Self.cls, Self.name, "1", "6"]:
         comptime sel = cocoakb_p_selector_for[Self.cls, Self.name, "1", "6"]
+        comptime kinds = cocoakb_p_arg_kinds_for_name_6[Self.cls, Self.name, "1"]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
+        _guard_str_arg[T5, (kinds >> 35) & 127]()
         comptime assert _Kind[Self.cls, Self.name, "1", "6"] != _NOSUCH, (
             "no such CLASS method on this class taking this many arguments: the"
             " selector it would send is not one the SDK records. Check the"
@@ -695,6 +835,9 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_1[
             Self.cls, Self.name, "1", p1
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_1[Self.cls, Self.name, "1", p1]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
         comptime assert _KindP1[Self.cls, Self.name, "1", p1] != _NOSUCH, (
             "no such CLASS method on this class with these keyword labels:"
             " the selector they build is not one the SDK records. Check each"
@@ -719,6 +862,10 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_2[
             Self.cls, Self.name, "1", p1, p2
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_2[Self.cls, Self.name, "1", p1, p2]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
         comptime assert _KindP2[Self.cls, Self.name, "1", p1, p2] != _NOSUCH, (
             "no such CLASS method on this class with these keyword labels:"
             " the selector they build is not one the SDK records. Check each"
@@ -743,6 +890,11 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_3[
             Self.cls, Self.name, "1", p1, p2, p3
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_3[Self.cls, Self.name, "1", p1, p2, p3]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
         comptime assert _KindP3[Self.cls, Self.name, "1", p1, p2, p3] != _NOSUCH, (
             "no such CLASS method on this class with these keyword labels:"
             " the selector they build is not one the SDK records. Check each"
@@ -768,6 +920,12 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_4[
             Self.cls, Self.name, "1", p1, p2, p3, p4
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_4[Self.cls, Self.name, "1", p1, p2, p3, p4]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
         comptime assert _KindP4[Self.cls, Self.name, "1", p1, p2, p3, p4] != _NOSUCH, (
             "no such CLASS method on this class with these keyword labels:"
             " the selector they build is not one the SDK records. Check each"
@@ -794,6 +952,13 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
         comptime sel = cocoakb_p_selector_for_parts_5[
             Self.cls, Self.name, "1", p1, p2, p3, p4, p5
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_parts_5[Self.cls, Self.name, "1", p1, p2, p3, p4, p5]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
+        _guard_str_arg[T5, (kinds >> 35) & 127]()
         comptime assert _KindP5[Self.cls, Self.name, "1", p1, p2, p3, p4, p5] != _NOSUCH, (
             "no such CLASS method on this class with these keyword labels:"
             " the selector they build is not one the SDK records. Check each"
@@ -813,7 +978,7 @@ struct BoundClass[cls: StringLiteral, name: StringLiteral](Copyable, Movable):
 
 
 struct Cls[cls: StringLiteral](Copyable, Movable):
-    """The class object itself, for `+` methods: `Cls["NSColor"].blackColor()`.
+    """The class object itself, for `+` methods: `Cls["NSColor"]().blackColor()`.
 
     Constructed by looking the class up, which is why it takes no argument --
     a class is one thing in the process, not a value anyone holds.
@@ -869,6 +1034,8 @@ struct Obj[cls: StringLiteral](Copyable, Movable):
         p1: StringLiteral, T0: AnyType
     ](a0: T0) -> Self:
         comptime form = cocoakb_p_init_form_for_parts_1[Self.cls, p1]
+        comptime kinds = cocoakb_p_arg_kinds_for_init_parts_1[Self.cls, p1]
+        _guard_str_arg[T0, kinds & 127]()
         comptime assert form != 0, (
             "no constructor for these labels on this class: looked for a"
             " class method whose selector's parts are the labels, and an"
@@ -895,6 +1062,9 @@ struct Obj[cls: StringLiteral](Copyable, Movable):
         p1: StringLiteral, p2: StringLiteral, T0: AnyType, T1: AnyType
     ](a0: T0, a1: T1) -> Self:
         comptime form = cocoakb_p_init_form_for_parts_2[Self.cls, p1, p2]
+        comptime kinds = cocoakb_p_arg_kinds_for_init_parts_2[Self.cls, p1, p2]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
         comptime assert form != 0, (
             "no constructor for these labels on this class: looked for a"
             " class method whose selector's parts are the labels, and an"
@@ -924,6 +1094,10 @@ struct Obj[cls: StringLiteral](Copyable, Movable):
         T0: AnyType, T1: AnyType, T2: AnyType,
     ](a0: T0, a1: T1, a2: T2) -> Self:
         comptime form = cocoakb_p_init_form_for_parts_3[Self.cls, p1, p2, p3]
+        comptime kinds = cocoakb_p_arg_kinds_for_init_parts_3[Self.cls, p1, p2, p3]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
         comptime assert form != 0, (
             "no constructor for these labels on this class: looked for a"
             " class method whose selector's parts are the labels, and an"
@@ -958,6 +1132,11 @@ struct Obj[cls: StringLiteral](Copyable, Movable):
         comptime form = cocoakb_p_init_form_for_parts_4[
             Self.cls, p1, p2, p3, p4
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_init_parts_4[Self.cls, p1, p2, p3, p4]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
         comptime assert form != 0, (
             "no constructor for these labels on this class: looked for a"
             " class method whose selector's parts are the labels, and an"
@@ -992,6 +1171,12 @@ struct Obj[cls: StringLiteral](Copyable, Movable):
         comptime form = cocoakb_p_init_form_for_parts_5[
             Self.cls, p1, p2, p3, p4, p5
         ]
+        comptime kinds = cocoakb_p_arg_kinds_for_init_parts_5[Self.cls, p1, p2, p3, p4, p5]
+        _guard_str_arg[T0, kinds & 127]()
+        _guard_str_arg[T1, (kinds >> 7) & 127]()
+        _guard_str_arg[T2, (kinds >> 14) & 127]()
+        _guard_str_arg[T3, (kinds >> 21) & 127]()
+        _guard_str_arg[T4, (kinds >> 28) & 127]()
         comptime assert form != 0, (
             "no constructor for these labels on this class: looked for a"
             " class method whose selector's parts are the labels, and an"
@@ -1018,6 +1203,20 @@ struct Obj[cls: StringLiteral](Copyable, Movable):
                 instance, a0, a1, a2, a3, a4
             ).addr()
         )
+
+# A property WRITE, sprint P3. `win.title = x` reaches this through the
+    # compiler's `__setattr_param__` hook: the property name arrives as a
+    # StringLiteral parameter, the setter it means (setTitle:) is assembled
+    # and verified in SQL, and the value carries the same argument-kind
+    # guard as every call. A read-only property is a compile error naming
+    # the class and the property.
+    def __setattr_param__[
+        name: StringLiteral, T: AnyType
+    ](self, value: T):
+        comptime sel = cocoakb_p_selector_for_setter[Self.cls, name]
+        comptime kinds = cocoakb_p_arg_kinds_for_setter[Self.cls, name]
+        _guard_str_arg[T, kinds & 127]()
+        _ = msg_send[ObjCObject, Self.cls, sel](ObjCObject(self.id), value)
 
     def __getattr_param__[name: StringLiteral](self) -> Bound[Self.cls, name]:
         """`obj.anything` -- the name arrives as a PARAMETER, which is what
