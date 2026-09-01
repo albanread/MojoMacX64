@@ -567,6 +567,18 @@ const char *VegaRTMetal_createSubBuffer(VRMetalBuf **out, void **devAddr,
 void VegaRTMetal_destroyBuffer(VRMetalBuf *buf) {
   if (!buf)
     return;
+  // Metal requires an app to keep resources alive until every encoded use
+  // has completed. Every host-observation path drains first (hostPtr, the
+  // copy family), but destruction IS an observation of the buffer by the
+  // host and skipped the drain: under asynchronous launch a committed but
+  // unwaited dispatch could still be reading this buffer when it was
+  // released and its registry/residency entries torn down. Drain here so
+  // the release and the unregisterRoot below happen only once the GPU is
+  // done. Our drainPending records the failure in ctx->deferredError
+  // itself, so it surfaces at the next synchronize; the returned message
+  // is intentionally dropped.
+  if (buf->ownsBuffer && buf->ctx)
+    (void)drainPending(buf->ctx);
   if (buf->ownsBuffer) {
     unregisterRoot(buf);
     objcRelease(buf->buffer);
@@ -668,6 +680,9 @@ const char *VegaRTMetal_copyRawHtoD(VRMetalCtx *ctx, uint64_t dstAddr,
                      (unsigned long long)dstAddr);
   id staging = msg<id>(ctx->device, "newBufferWithBytes:length:options:",
                        src, static_cast<unsigned long>(bytes), kStorageShared);
+  if (!staging)
+    return vrmErrorf("VegaRT[metal]: raw HtoD staging alloc of %zu bytes failed",
+                     bytes);
   BlitOp op;
   op.src = staging;
   op.dst = target;
@@ -687,6 +702,9 @@ const char *VegaRTMetal_copyRawDtoH(VRMetalCtx *ctx, void *dst,
                      (unsigned long long)srcAddr);
   id staging = msg<id>(ctx->device, "newBufferWithLength:options:",
                        static_cast<unsigned long>(bytes), kStorageShared);
+  if (!staging)
+    return vrmErrorf("VegaRT[metal]: raw DtoH staging alloc of %zu bytes failed",
+                     bytes);
   BlitOp op;
   op.src = source;
   op.srcOff = off;

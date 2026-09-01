@@ -2980,3 +2980,28 @@ rule correctly refuses it; fork-side selection issue), and fma_peak_bench
 dies at SC compilation ("call to an undefined label") — the convergent-
 barrier work it resembles is already ours (54391a96); this is a different
 defect in the emitted AIR that Apple's compiler rejects.
+
+## 2026-09-01 — V3: AsyncRT lifetimes, transplanted (ed3a5302)
+
+Four repairs into the renamed VegaRT files, structure preserved:
+
+- destroyBuffer now drains before releasing (destruction IS a host
+  observation; our drainPending records the deferred error itself, so the
+  dropped return value is the only adaptation).
+- createStream retains its context; VRStream grows the out-of-line dtor.
+  The default stream stays unretained (context owns it), as theirs does.
+- CLOCK_RATE refuses on Metal contexts instead of reporting this Xeon's
+  base clock for a Radeon.
+- The raw-copy staging allocations (copyRawHtoD/copyRawDtoH) report
+  allocation failure instead of encoding a nil buffer; the buffer-path
+  copies already checked.
+
+lifetime_stress.c ported with only the name substitutions (VegaRTMetal_,
+VRMetalCtx/Buf, VegaRTInternal.h) and a corrected build line (C++ headers;
+-lVegaRT with rpath). 200/200 clean runs under MTL_DEBUG_LAYER +
+MTL_SHADER_VALIDATION interleaved with the V2 probes and matmul — no
+regression, batching intact.
+
+Also standing from V2: the VegaRT-side hoisted-capture binding loop is now
+dead code (the compiler no longer emits __vega_cap_ params); left in place,
+to be removed with the next AsyncRT sync that touches loadFunction.
