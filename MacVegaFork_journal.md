@@ -2857,3 +2857,35 @@ The wave64 work, the register-tiled GEMM, the load-width fixes and the mat-vec
 tuning all stand — that is what made the card useful. This was the one that did
 not pay, and it is recorded so the next stunt on six-year-old hardware starts with
 the baseline instead of the kernels.
+
+## 2026-09-01 — V0 baseline before adopting 5c5748d1..14f04041
+
+The adoption plan and per-commit verdicts are in ADOPTION_SPRINTS.md. This is
+the measured state of the tree at 513f4024 before any of it lands, so every
+later gate has something to diff against. Build first: the canonical command
+is `./bazelw build --config=build-mojo --config=release //KGEN:mojo` — both
+configs, no exceptions. `--config=release` is what keeps LLVM/MLIR symbols
+visible in the shared libraries (.bazelrc:65-92); building without it links a
+libLLVM.dylib that exports nothing, and the failure surfaces later as
+`dlopen(libKGENCompilerRTShared.dylib): Symbol not found` and undefined
+`llvm::` symbols at the libMLIR link. Ask how that was learned.
+
+Gates at tip:
+
+- `tools/check-parity.sh` — **parity OK against 5c5748d1**.
+- `spikes/run-cocoa-checks.sh` — **33 passed, 0 failed, 0 not ported**.
+- `spikes/s1-metal-smoke/run.sh` — device up; vadd PASS (0/1048576 wrong);
+  SIMD width 64 with shuffle_xor OK; VRAM 169 GB/s r+w; HtoD 9.3 GB/s.
+  simdgroup_matrix NO and double NO are the card's, not ours.
+
+Kernel suite (build + run, `--target-accelerator=metal-vega2`; `mojo run`
+cannot JIT these — the VegaRT symbols only link on `build`):
+
+- test_barrier, test_sum, test_prefix_sum, test_accelerator_arch — **PASS**
+- test_amd_format — **RED**: "AIR module dereferences 11 generic
+  (addrspace…)" — the capture-pack class; V2's keystone 582ae833 owns it.
+- spikes/air_perf/fma_peak_bench — **RED**: SC compilation failure, "call
+  to an undefined label" — the divergence/convergence family; V2's
+  228f57d2 owns it.
+- spikes/matmul — **0.81 ms** at 1024³, **~2650 GFLOP/s**, stable across
+  runs (0.8086–0.8138 ms).
