@@ -6,38 +6,46 @@ target triple = "air64-apple-macosx14.2.0"
 ; Function Attrs: convergent mustprogress nounwind willreturn
 declare void @air.wg.barrier(i32, i32) #0
 
+; Function Attrs: mustprogress nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none)
+declare i64 @llvm.smin.i64(i64, i64) #1
+
 define void @test_barrier_kernel_DType6A6AcB6A6AeBoA6A6A_fda97a3e1af055cc(ptr addrspace(1) nofree noundef readonly "air-buffer-no-alias" %0, ptr addrspace(1) nofree noundef writeonly "air-buffer-no-alias" %1, ptr addrspace(1) nofree noundef "air-buffer-no-alias" %2, ptr addrspace(2) noundef %3, <3 x i32> %4, <3 x i32> %5, <3 x i32> %6) {
   %.val = load i32, ptr addrspace(2) %3, align 4
   %8 = sext i32 %.val to i64
-  %9 = extractelement <3 x i32> %4, i32 0
-  %10 = zext i32 %9 to i64
-  %11 = extractelement <3 x i32> %5, i32 0
-  %12 = zext i32 %11 to i64
-  %13 = extractelement <3 x i32> %6, i32 0
-  %14 = sext i32 %13 to i64
-  %15 = mul nsw i64 %14, %12
-  %16 = add nsw i64 %15, %10
-  %.not = icmp slt i64 %16, %8
-  br i1 %.not, label %17, label %25
-
-17:                                               ; preds = %7
-  %18 = getelementptr inbounds [4 x i8], ptr addrspace(1) %2, i64 %16
-  %19 = getelementptr inbounds [4 x i8], ptr addrspace(1) %0, i64 %16
-  %20 = getelementptr inbounds [4 x i8], ptr addrspace(1) %1, i64 %16
-  %21 = load float, ptr addrspace(1) %19, align 4
-  store float %21, ptr addrspace(1) %18, align 4
+  %9 = add nsw i64 %8, -1
+  %10 = extractelement <3 x i32> %4, i32 0
+  %11 = zext i32 %10 to i64
+  %12 = extractelement <3 x i32> %5, i32 0
+  %13 = zext i32 %12 to i64
+  %14 = extractelement <3 x i32> %6, i32 0
+  %15 = sext i32 %14 to i64
+  %16 = mul nsw i64 %15, %13
+  %17 = add nsw i64 %16, %11
+  %18 = tail call i64 @llvm.smin.i64(i64 %17, i64 %9)
+  %19 = icmp slt i32 %.val, 1
+  %20 = select i1 %19, i64 0, i64 %18
+  %21 = getelementptr inbounds [4 x i8], ptr addrspace(1) %2, i64 %17
+  %22 = getelementptr inbounds [4 x i8], ptr addrspace(1) %0, i64 %20
+  %23 = load float, ptr addrspace(1) %22, align 4
+  store float %23, ptr addrspace(1) %21, align 4
   tail call void @air.wg.barrier(i32 2, i32 1)
-  %22 = load float, ptr addrspace(1) %18, align 4
-  %23 = load float, ptr addrspace(1) %2, align 4
-  %24 = fadd contract float %22, %23
-  store float %24, ptr addrspace(1) %20, align 4
-  br label %25
+  %24 = icmp slt i64 %17, %8
+  br i1 %24, label %25, label %30
 
-25:                                               ; preds = %7, %17
+25:                                               ; preds = %7
+  %26 = load float, ptr addrspace(1) %21, align 4
+  %27 = load float, ptr addrspace(1) %2, align 4
+  %28 = fadd contract float %26, %27
+  %29 = getelementptr inbounds [4 x i8], ptr addrspace(1) %1, i64 %17
+  store float %28, ptr addrspace(1) %29, align 4
+  br label %30
+
+30:                                               ; preds = %7, %25
   ret void
 }
 
 attributes #0 = { convergent mustprogress nounwind willreturn }
+attributes #1 = { mustprogress nocallback nocreateundeforpoison nofree nosync nounwind speculatable willreturn memory(none) }
 
 !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8, !9}
 !air.kernel = !{!10}

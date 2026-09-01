@@ -916,28 +916,106 @@ const char *VegaRTMetal_launch(VRMetalCtx *ctx, VRMetalFunc *fn,
   id enc = msg<id>(cb, "computeCommandEncoder");
   msg<void>(enc, "setComputePipelineState:", fn->pipeline);
 
+  static const bool traceArgs = ::getenv("VEGART_TRACE_ARGS") != nullptr;
+  if (traceArgs) {
+    fprintf(stderr, "[vegart] launch '%s' argc=%u slots=%zu hoists=%zu\n",
+            fn->name.c_str(), argc, fn->argSlots.size(), fn->hoists.size());
+    for (size_t s = 0; s < fn->argSlots.size(); ++s)
+      fprintf(stderr, "[vegart]   slot[%zu] known=%d deviceBuffer=%d\n", s,
+              (int)fn->argSlots[s].known,
+              (int)fn->argSlots[s].deviceBuffer);
+  }
   for (uint32_t i = 0; i < argc; i++) {
-    // Prefer the KERNEL'S OWN CONTRACT, read from pipeline reflection at load
-    // time, over any guess about the value being passed.
+    // Prefer the kernel's own contract, recorded from pipeline reflection at
+    // load time (VRMetalArgSlot). It is the compiler's decision read straight
+    // back, so it needs no inference.
     //
-    // The old rule was: any >=8-byte argument whose leading word resolves in
-    // the allocation registry is a device pointer. That is a guess about a
-    // value, and it is wrong in one direction or the other -- a scalar that
-    // happens to hold a live GPU address binds as a buffer and the kernel
-    // reads the wrong memory, silently. The contract cannot be fooled that
-    // way: the kernel either declares the slot as a pointer or it does not.
-    //
-    // Explicit caller flags still win (the caller knows what it packed), and
-    // the value heuristic remains only for the case where reflection was
-    // unavailable, so a missing contract degrades rather than refuses.
-    bool isDev = argIsDevicePtr ? argIsDevicePtr[i] : false;
+    // The old rule here let explicit caller flags WIN unconditionally, and
+    // the flags are wrong for CAPTURES on this backend. _device_context_metal
+    // marks every capture slot false -- "captures are raw values, never
+    // device buffers" -- which holds on CUDA, where a captured pointer is
+    // just an integer the kernel dereferences. It does not hold here: the
+    // backend promotes a captured device pointer into a real addrspace(1)
+    // kernel buffer parameter, so the kernel expects a BINDING, not the
+    // address bytes. Binding it with setBytes instead put the address value
+    // where the kernel expected the buffer base, and the kernel read zeroes
+    // through it (spikes/capture-abi/agg_caps: "pack mismatch", every
+    // element reading the +bias constant alone).
     const VRMetalArgSlot *slot =
         i < fn->argSlots.size() && fn->argSlots[i].known ? &fn->argSlots[i]
                                                          : nullptr;
-    if (!argIsDevicePtr) {
-      if (slot) {
-        isDev = slot->deviceBuffer;
-      } else if (argSizes && argSizes[i] >= 8) {
+    bool isDev;
+    // Explicit caller flags WIN over reflection when they say "device".
+    //
+    // The reflection discriminator -- bufferDataType == MTLDataTypeNone --
+    // identifies a device buffer only for kernels WE generate, whose
+    // parameter is `{} addrspace(1)*` with an opaque pointee. A kernel
+    // compiled from MSL source declares `device float*`, so Metal reports
+    // Float/4 and the same test calls it a constant. That is a real kernel
+    // taking a real buffer, and the runtime smoke test (saxpy from MSL) is
+    // exactly that shape -- it would fail the size check below the moment
+    // reflection was introduced.
+    //
+    // Reflection is still what settles the case the flags get wrong
+    // (captures, flagged false but genuinely device pointers), so the rule is
+    // "device if EITHER source says so".
+    const bool flaggedDev = argIsDevicePtr && argIsDevicePtr[i];
+    if (fn->fromMTLB) {
+      // Compiler-generated metallib: reflection IS the contract.
+      //
+      // Every slot must be known. A generated kernel whose reflection does
+      // not describe an index the caller is binding means the compiler and
+      // the driver disagree about the signature, and guessing which is right
+      // is how a scalar gets bound as a buffer.
+      if (!slot) {
+        msg<void>(enc, "endEncoding");
+        return vrmErrorf("VegaRT[metal]: '%s' is a compiler-generated kernel "
+                         "but pipeline reflection describes no argument at "
+                         "index %u, while the host is binding %u. The "
+                         "compiler's signature and the driver's reflected "
+                         "contract disagree.",
+                         fn->name.c_str(), i, argc);
+      }
+      // Caller flags are CHECKED against reflection, never allowed to
+      // override it. A flag that disagrees is a real contract mismatch and
+      // worth saying so, but the kernel's own declaration wins.
+      isDev = slot->deviceBuffer;
+      if (argIsDevicePtr && flaggedDev != isDev)
+        fprintf(stderr,
+                "[vegart] '%s' arg %u: caller says %s, reflection says %s; "
+                "using reflection\n",
+                fn->name.c_str(), i, flaggedDev ? "device" : "constant",
+                isDev ? "device" : "constant");
+    } else if (slot) {
+      // Raw MSL, with reflection available but not decisive: the
+      // MTLDataTypeNone discriminator does not identify a device buffer here,
+      // so either source saying "device" is taken at its word.
+      isDev = slot->deviceBuffer || flaggedDev;
+      // A constant parameter must be handed exactly the bytes it declares.
+      // If the two ever disagree neither binding is right and the kernel
+      // reads undefined memory, so refuse rather than run. No test trips
+      // this today -- which is the point: it is a standing invariant on the
+      // argument contract, cheap to check, and the failure it guards against
+      // is silent.
+      if (!isDev && argSizes && argSizes[i] != slot->declaredSize) {
+        msg<void>(enc, "endEncoding");
+        return vrmErrorf("VegaRT[metal]: '%s' arg %u expects %llu bytes of "
+                         "constant data (air.arg_type_size), host supplied "
+                         "%llu. The kernel's argument contract and the launch "
+                         "path disagree; binding either way would read "
+                         "undefined memory.",
+                         fn->name.c_str(), i,
+                         (unsigned long long)slot->declaredSize,
+                         (unsigned long long)argSizes[i]);
+      }
+    } else {
+      // No reflection: fall back to the flags, then to the registry for an
+      // 8-byte value the flags call a scalar. Captures arrive flagged false
+      // because that is true on CUDA, where a captured pointer is just an
+      // integer the kernel dereferences; here it may be a real buffer
+      // parameter.
+      isDev = argIsDevicePtr ? argIsDevicePtr[i] : false;
+      if (!isDev && argSizes && argSizes[i] >= 8) {
         uint64_t maybe = 0;
         memcpy(&maybe, argAddrs[i], sizeof(maybe));
         size_t off = 0;
@@ -956,10 +1034,16 @@ const char *VegaRTMetal_launch(VRMetalCtx *ctx, VRMetalFunc *fn,
                          "address 0x%llx",
                          i, (unsigned long long)addr);
       }
+      if (traceArgs)
+        fprintf(stderr, "[vegart]   arg[%u] BUFFER addr=0x%llx off=%zu\n", i,
+                (unsigned long long)addr, off);
       msg<void>(enc, "setBuffer:offset:atIndex:", buffer,
                 static_cast<unsigned long>(off), static_cast<unsigned long>(i));
     } else {
       uint64_t size = argSizes ? argSizes[i] : 0;
+      if (traceArgs)
+        fprintf(stderr, "[vegart]   arg[%u] BYTES size=%llu\n", i,
+                (unsigned long long)size);
       msg<void>(enc, "setBytes:length:atIndex:", argAddrs[i],
                 static_cast<unsigned long>(size),
                 static_cast<unsigned long>(i));

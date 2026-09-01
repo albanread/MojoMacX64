@@ -63,6 +63,7 @@
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -274,94 +275,52 @@ llvm::Function *legalizeKernel(llvm::Function &fn,
   // this rewrite is the address-space half of the closed MetalAIRPass.
   llvm::LLVMContext &ctx_ = fn.getContext();
 
-  // ── Captured-pointer hoisting ──────────────────────────────────────────
-  // A device pointer that arrives inside a by-value capture struct is just a
-  // raw address; AMD's Metal backend cannot resolve it to a buffer resource
-  // descriptor and crashes lowering any access through it. Hoist each such
-  // pointer into a real kernel buffer parameter, named
-  // `__vega_cap_<srcParam>_<byteOffset>` so the runtime can recover — via
-  // pipeline reflection — which capture-blob bytes hold the address to bind
-  // there. See AIR_on_AMD.md.
-  struct HoistedCapture {
-    unsigned srcParam;
-    uint64_t offset;
-    llvm::SmallVector<llvm::ExtractValueInst *, 4> uses;
-  };
-  llvm::SmallVector<HoistedCapture, 4> hoists;
-  {
-    const llvm::DataLayout &dl = m.getDataLayout();
-    for (llvm::BasicBlock &bb : fn)
-      for (llvm::Instruction &inst : bb) {
-        auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(&inst);
-        if (!ev || !ev->getType()->isPointerTy())
-          continue;
-
-        // Walk back to the root parameter through CHAINED extractvalue. A
-        // descriptor blob holding several tensors is a struct of structs, and
-        // the frontend pulls the per-tensor struct out first and its pointer
-        // out second -- so the aggregate is usually another extractvalue, not
-        // the Argument. Matching only the direct-Argument case hoisted
-        // whichever pointer happened to be unpacked in one step and left the
-        // rest generic, which on this hardware is a null resource descriptor
-        // and a dead compiler service.
-        llvm::SmallVector<unsigned, 8> path;
-        llvm::Value *node = ev;
-        llvm::Argument *arg = nullptr;
-        for (unsigned depth = 0; depth < 16; ++depth) {
-          auto *step = llvm::dyn_cast<llvm::ExtractValueInst>(node);
-          if (!step)
-            break;
-          // Prepend: we are walking outwards, the path reads inwards.
-          path.insert(path.begin(), step->getIndices().begin(),
-                      step->getIndices().end());
-          llvm::Value *aggregate = step->getAggregateOperand();
-          if (auto *a = llvm::dyn_cast<llvm::Argument>(aggregate)) {
-            arg = a;
-            break;
-          }
-          node = aggregate;
-        }
-        if (!arg || arg->getParent() != &fn)
-          continue;
-
-        // Walk the aggregate manually: getIndexedOffsetInType wants Values,
-        // while extractvalue carries constant unsigned indices.
-        uint64_t off = 0;
-        llvm::Type *cur = arg->getType();
-        for (unsigned idx : path) {
-          if (auto *st = llvm::dyn_cast<llvm::StructType>(cur)) {
-            off += dl.getStructLayout(st)->getElementOffset(idx);
-            cur = st->getElementType(idx);
-          } else if (auto *at = llvm::dyn_cast<llvm::ArrayType>(cur)) {
-            off += idx * dl.getTypeAllocSize(at->getElementType());
-            cur = at->getElementType();
-          } else {
-            cur = nullptr;
-            break;
-          }
-        }
-        if (!cur)
-          continue;
-        HoistedCapture *slot = nullptr;
-        for (HoistedCapture &h : hoists)
-          if (h.srcParam == arg->getArgNo() && h.offset == off)
-            slot = &h;
-        if (!slot) {
-          hoists.push_back({arg->getArgNo(), off, {}});
-          slot = &hoists.back();
-        }
-        slot->uses.push_back(ev);
-      }
-  }
-
   // By-value scalar params become constant-address-space(2) pointer params —
   // AIR's model for MSL `constant T&` — loaded at entry; the runtime binds
   // them with setBytes at the same index. Generic pointers move to device
   // AS(1).
+  //
+  // A pointer parameter carrying byval of a STRUCT pointee is neither: it is
+  // a marshaled argument pack (a capture aggregate the launcher passes as
+  // bytes), and it becomes a constant-AS(2) pointer used directly — no entry
+  // load, the body reads its fields through AS2 like Apple's own
+  // `constant Caps&`. AirLowering attaches byval with the pointee type
+  // converted where it still exists; by this point the parameter itself is
+  // opaque, so the attribute is the only surviving witness of what it was.
+  // Pointer loads out of the pack are turned into device pointers by
+  // deviceizeCapturedPointers, which already handles AS2 sources.
+  //
+  // Before this rule the pack was typed device AS(1) — "caller says
+  // constant, reflection says device" — and the launch bound host bytes as a
+  // device address: kernels read garbage and the runtime refused later ones
+  // with "unknown device address".
   llvm::SmallVector<llvm::Type *, 8> paramTypes;
   llvm::SmallVector<llvm::Type *, 8> scalarOrigTypes; // per-param, null if ptr
-  for (llvm::Type *ty : fn.getFunctionType()->params()) {
+  llvm::SmallVector<llvm::Type *, 8> packTypes; // marshaled-pack pointee, or null
+  for (auto [argIdx, ty] :
+       llvm::enumerate(fn.getFunctionType()->params())) {
+    llvm::Type *packTy = nullptr;
     if (auto *pt = llvm::dyn_cast<llvm::PointerType>(ty)) {
+      if (llvm::Attribute byval =
+              fn.getArg(argIdx)->getAttribute(llvm::Attribute::ByVal);
+          byval.isValid()) {
+        // A NON-EMPTY struct pointee. An opaque pointer's pointee converts
+        // to the empty struct `{}`, and a mutable device buffer arrives with
+        // exactly that shape -- accepting it here would type every opaque
+        // device buffer a constant. The empty struct is the "pointee
+        // unknown" case and means device, precisely the opposite of the pack
+        // it resembles.
+        if (llvm::Type *pTy = byval.getValueAsType();
+            pTy && pt->getAddressSpace() == 0 && pTy->isStructTy() &&
+            pTy->getStructNumElements() > 0)
+          packTy = pTy;
+      }
+    }
+    packTypes.push_back(packTy);
+    if (packTy) {
+      scalarOrigTypes.push_back(nullptr);
+      paramTypes.push_back(llvm::PointerType::get(ctx_, 2));
+    } else if (auto *pt = llvm::dyn_cast<llvm::PointerType>(ty)) {
       scalarOrigTypes.push_back(nullptr);
       paramTypes.push_back(pt->getAddressSpace() == 0
                                ? llvm::PointerType::get(ctx_, 1)
@@ -371,9 +330,6 @@ llvm::Function *legalizeKernel(llvm::Function &fn,
       paramTypes.push_back(llvm::PointerType::get(ctx_, 2));
     }
   }
-  unsigned firstHoistIdx = paramTypes.size();
-  for (unsigned i = 0; i < hoists.size(); ++i)
-    paramTypes.push_back(llvm::PointerType::get(ctx_, 1));
   unsigned firstBuiltinIdx = paramTypes.size();
   for (KernelBuiltinUse &use : uses)
     paramTypes.push_back(use.anyDimensioned
@@ -422,26 +378,6 @@ llvm::Function *legalizeKernel(llvm::Function &fn,
   }
   propagatePointerAS(retype);
 
-  // Point the captured-pointer uses at their new buffer parameters.
-  for (unsigned h = 0; h < hoists.size(); ++h) {
-    llvm::Argument *param = newFn->getArg(firstHoistIdx + h);
-    param->setName(llvm::Twine("__vega_cap_") + llvm::Twine(hoists[h].srcParam) +
-                   "_" + llvm::Twine(hoists[h].offset));
-    param->addAttr(llvm::Attribute::get(c, "air-buffer-no-alias"));
-    for (llvm::ExtractValueInst *ev : hoists[h].uses) {
-      llvm::SmallVector<llvm::Use *, 8> uses;
-      for (llvm::Use &u : ev->uses())
-        uses.push_back(&u);
-      for (llvm::Use *u : uses)
-        u->set(param);
-      ev->eraseFromParent();
-    }
-    // The users were typed off an AS0 pointer; carry the device address
-    // space through them (a bitcast cannot cross address spaces).
-    llvm::SmallVector<llvm::Value *, 16> retype{param};
-    propagatePointerAS(retype);
-  }
-
   // Replace shim calls with reads of the new parameters.
   for (unsigned u = 0; u < uses.size(); ++u) {
     llvm::Argument *arg = newFn->getArg(firstBuiltinIdx + u);
@@ -466,47 +402,42 @@ llvm::Function *legalizeKernel(llvm::Function &fn,
 
   // Per-argument AIR metadata. Leading params: pointers become air.buffer
   // entries whose location_index is the parameter index — the exact order
-  // VegaRT binds buffers at launch. By-value scalars keep their position but
-  // are not listed (the golden sample lists buffers and builtins only... it
-  // listed all three including the by-value id as builtin; scalars passed
-  // by value from Mojo become setBytes-bound constant buffers instead), so
-  // v1 requires kernels whose leading params are all pointers.
-  // Original params only — hoisted and builtin params get their own records
+  // VegaRT binds buffers at launch. By-value scalars are listed too, as
+  // constant-address-space (2) buffers sized to the scalar: the entry load
+  // above reads through that pointer and the runtime binds its bytes with
+  // setBytes at the same index.
+  // Original params only — builtin params get their own records
   // below, and scalarOrigTypes is sized to the original parameter list.
-  for (unsigned i = 0; i != firstHoistIdx; ++i) {
+  for (unsigned i = 0; i != firstBuiltinIdx; ++i) {
     llvm::Argument *arg = newFn->getArg(i);
     bool isScalar = scalarOrigTypes[i] != nullptr;
-    unsigned as = isScalar
+    bool isPack = packTypes[i] != nullptr;
+    unsigned as = isScalar || isPack
                       ? 2u
                       : llvm::cast<llvm::PointerType>(arg->getType())
                             ->getAddressSpace();
+    // The pack's size must be the same number the launcher computed when it
+    // packed the bytes (Mojo size_of of the argument's device type), or the
+    // runtime's constant-binding size check would refuse the launch.
     unsigned size =
-        isScalar ? static_cast<unsigned>(
-                       m.getDataLayout().getTypeAllocSize(scalarOrigTypes[i]))
-                 : 4u;
+        isScalar
+            ? static_cast<unsigned>(
+                  m.getDataLayout().getTypeAllocSize(scalarOrigTypes[i]))
+            : isPack ? static_cast<unsigned>(
+                           m.getDataLayout().getTypeAllocSize(packTypes[i]))
+                     : 4u;
     argMD.push_back(mdStrings(
         c, {mdI32(c, i), mdStr(c, "air.buffer"),
             mdStr(c, "air.location_index"), mdI32(c, i), mdI32(c, 1),
-            mdStr(c, isScalar ? "air.read" : "air.read_write"),
+            mdStr(c, isScalar || isPack ? "air.read" : "air.read_write"),
             mdStr(c, "air.address_space"), mdI32(c, as ? as : 1),
             mdStr(c, "air.arg_type_size"), mdI32(c, size),
             mdStr(c, "air.arg_type_align_size"), mdI32(c, size),
-            mdStr(c, "air.arg_type_name"), mdStr(c, isScalar ? "uint" : "void"),
+            mdStr(c, "air.arg_type_name"),
+            mdStr(c, isScalar || isPack ? "uint" : "void"),
             mdStr(c, "air.arg_name"), mdStr(c, arg->getName())}));
-    if (!isScalar)
+    if (!isScalar && !isPack)
       arg->addAttr(llvm::Attribute::get(c, "air-buffer-no-alias"));
-  }
-  for (unsigned h = 0; h < hoists.size(); ++h) {
-    unsigned idx = firstHoistIdx + h;
-    argMD.push_back(mdStrings(
-        c, {mdI32(c, idx), mdStr(c, "air.buffer"),
-            mdStr(c, "air.location_index"), mdI32(c, idx), mdI32(c, 1),
-            mdStr(c, "air.read_write"), mdStr(c, "air.address_space"),
-            mdI32(c, 1), mdStr(c, "air.arg_type_size"), mdI32(c, 4),
-            mdStr(c, "air.arg_type_align_size"), mdI32(c, 4),
-            mdStr(c, "air.arg_type_name"), mdStr(c, "void"),
-            mdStr(c, "air.arg_name"),
-            mdStr(c, newFn->getArg(idx)->getName())}));
   }
   for (unsigned u = 0; u < uses.size(); ++u) {
     unsigned idx = firstBuiltinIdx + u;
@@ -631,8 +562,6 @@ void mangleAirOps(llvm::Module &m) {
 // ILTargetLowering::getPtrRsrcId <- getRsrcDescNode <- LowerSTORE, which the
 // runtime reports only as "Compilation failed due to an interrupted
 // connection: XPC_ERROR_CONNECTION_INTERRUPTED".
-//
-// Retype such loads to device AS1 and propagate through their use graph.
 void deviceizeCapturedPointers(llvm::Module &m) {
   llvm::LLVMContext &c = m.getContext();
   for (llvm::Function &fn : m) {
@@ -653,32 +582,109 @@ void deviceizeCapturedPointers(llvm::Module &m) {
                         srcTy->getAddressSpace() == 1))
             sources.push_back(ld);
         }
-        // NOTE: pointers extracted from a by-value capture struct are
-        // handled by the hoisting pass in legalizeKernel, which turns them
-        // into real buffer parameters — a strictly better fix, since AMD
-        // needs a bound resource and not merely a device-space address.
-        // Casting them here would leave a same-address-space addrspacecast
-        // behind once hoisting rewrites the uses.
+        // A pointer pulled out of a capture struct with extractvalue. The
+        // fork did not handle these here -- the hoisting pass in
+        // legalizeKernel rewrote them into real buffer parameters instead,
+        // because AMD needs a bound resource and not merely a device-space
+        // address. That pass is gone on Apple Silicon (it burns one of the
+        // 31 buffer slots per captured pointer), so the address space has to
+        // be corrected here instead.
+        //
+        // The aggregate is the capture blob, which legalizeKernel has already
+        // turned into an AS2 `constant T&` param loaded at entry -- so the
+        // extracted pointer is a device pointer, exactly as Apple's own
+        // compiler types it (`%struct.Caps = type { float addrspace(1)*, .. }`).
+        if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(&inst)) {
+          llvm::Value *agg = ev->getAggregateOperand();
+          // Walk the aggregate chain to its root before judging it. A
+          // descriptor blob holding several tensors arrives as a struct of
+          // structs, and the frontend pulls the per-tensor struct out first
+          // and its pointer out second -- so the aggregate here is usually
+          // another extractvalue, not the load. Testing only the immediate
+          // aggregate deviceized whichever pointer the frontend happened to
+          // extract in one step and left every other one generic, which on
+          // AIR means it is not addressable at all: the kernel's stores went
+          // to addrspace(1) and its loads to addrspace(0), so writes landed
+          // and reads returned zero. That is a whole output buffer of zeroes
+          // with nothing reported anywhere.
+            // ...and the chain is not always a straight line. A kernel choosing
+            // between two descriptors emits `select` on the WHOLE struct, and a
+            // loop-carried one emits `phi`; the pointer is extracted from that. So
+            // the walk has to branch, and a value counts only if EVERY root reaching
+            // it is constant-buffer derived -- one non-buffer root and this is not
+            // necessarily a device address.
+            //
+            // Third shape of the same defect (direct load, nested extractvalue, now
+            // select/phi). address-spaces.md says it plainly: write one of these and
+            // you must write all of them, or they surface weeks apart.
+            std::function<bool(llvm::Value *, unsigned)> rootsAreBuffer =
+                [&](llvm::Value *v, unsigned depth) -> bool {
+              if (depth > 16)
+                return false; // give up rather than chase a cycle
+              if (llvm::isa<llvm::Argument>(v))
+                return true;
+              if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+                auto *srcTy = llvm::dyn_cast<llvm::PointerType>(
+                    ld->getPointerOperand()->getType());
+                return srcTy && (srcTy->getAddressSpace() == 2 ||
+                                 srcTy->getAddressSpace() == 1);
+              }
+              if (auto *outer = llvm::dyn_cast<llvm::ExtractValueInst>(v))
+                return rootsAreBuffer(outer->getAggregateOperand(), depth + 1);
+              if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(v))
+                return rootsAreBuffer(sel->getTrueValue(), depth + 1) &&
+                       rootsAreBuffer(sel->getFalseValue(), depth + 1);
+              if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
+                for (llvm::Value *in : phi->incoming_values())
+                  if (!rootsAreBuffer(in, depth + 1))
+                    return false;
+                return phi->getNumIncomingValues() > 0;
+              }
+              if (auto *ins = llvm::dyn_cast<llvm::InsertValueInst>(v))
+                return rootsAreBuffer(ins->getAggregateOperand(), depth + 1);
+              return false;
+            };
+            if (rootsAreBuffer(agg, 0))
+              sources.push_back(ev);
+        }
       }
     for (llvm::Instruction *src : sources) {
-      // Insert an explicit addrspacecast rather than mutating the type:
-      //  - an extractvalue's type is recomputed from its aggregate, so a
-      //    mutation does not survive serialization, and the mismatch gets
-      //    reconciled downstream as a ptrtoint/inttoptr round trip;
-      //  - inttoptr DESTROYS POINTER PROVENANCE, which is precisely what
-      //    AMD's getPtrRsrcId needs to find the buffer resource. An
-      //    addrspacecast keeps the chain intact.
+      // Round-trip through an integer rather than addrspacecast'ing.
+      //
+      // The fork used addrspacecast here, on the grounds that inttoptr
+      // destroys the pointer provenance AMD's getPtrRsrcId needs to find a
+      // buffer resource. That is an AMD constraint and it does not apply to
+      // Apple Silicon, where the reverse is true: an integer round trip is
+      // Apple's OWN idiom and addrspacecast is not used at all.
+      //
+      // Golden samples say so plainly. Casting a raw 64-bit address to a
+      // device pointer in MSL:
+      //
+      //   %6 = inttoptr i64 %5 to float addrspace(1)*
+      //
+      // and across every sample taken from `xcrun metal -S -emit-llvm` --
+      // plain buffers, capture structs with device pointers, raw-address
+      // deref, simd ops -- there are ZERO addrspacecast instructions and ZERO
+      // addrspace(0) pointers. AIR has no generic address space to cast from,
+      // so a generic->device addrspacecast is a construct Apple's own
+      // compiler never emits, and the value it produced did not address
+      // device memory: test_function_mts wrote a grid of zeroes through one.
       llvm::Instruction *insertPt = src->getNextNode();
       if (!insertPt)
         continue;
       llvm::IRBuilder<> b(insertPt);
-      llvm::Value *cast = b.CreateAddrSpaceCast(
-          src, llvm::PointerType::get(c, 1), src->getName() + ".dev");
+      llvm::Value *asInt = b.CreatePtrToInt(src, llvm::Type::getInt64Ty(c),
+                                            src->getName() + ".addr");
+      llvm::Value *cast = b.CreateIntToPtr(
+          asInt, llvm::PointerType::get(c, 1), src->getName() + ".dev");
       // replaceUsesWithIf demands identical types, which an addrspacecast
       // deliberately does not have; rewrite the uses directly.
+      // Skip BOTH instructions we just created. `asInt` is the one that
+      // consumes `src` now; rewriting its operand to `cast` would make the
+      // ptrtoint feed on the inttoptr derived from it -- a cycle.
       llvm::SmallVector<llvm::Use *, 8> uses;
       for (llvm::Use &u : src->uses())
-        if (u.getUser() != cast)
+        if (u.getUser() != cast && u.getUser() != asInt)
           uses.push_back(&u);
       for (llvm::Use *u : uses)
         u->set(cast);
@@ -1134,6 +1140,11 @@ llvm::Error legalizeModule(llvm::Module &m) {
     fn.removeFnAttr("target-cpu");
     fn.removeFnAttr("target-features");
     fn.removeFnAttr("tune-cpu");
+    // Ours, not Apple's: the exported-kernel mark stamped by AirLowering's
+    // markExportedKernel, and the byval attributes carrying the marshaled-
+    // argument-pack typing. Both did their job by legalizeKernel; neither
+    // belongs in a module handed to the AIR reader.
+    fn.removeFnAttr("air-kernel");
     // Only external declarations, to match the golden sample. LLVM requires
     // local linkage to imply dso_local ("GlobalValue with local linkage or
     // non-default visibility must be dso_local!"), so clearing it on internal
@@ -1141,6 +1152,7 @@ llvm::Error legalizeModule(llvm::Module &m) {
     if (!fn.hasLocalLinkage())
       fn.setDSOLocal(false);
     for (llvm::Argument &arg : fn.args()) {
+      arg.removeAttr(llvm::Attribute::ByVal);
       arg.removeAttr(llvm::Attribute::Captures);
       arg.removeAttr(llvm::Attribute::Range);
       arg.removeAttr(llvm::Attribute::Initializes);

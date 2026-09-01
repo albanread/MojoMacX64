@@ -2924,3 +2924,59 @@ Gates: kernel suite PASS (barrier/sum/prefix/arch), matmul 0.812 ms /
 2644 GFLOP/s (baseline 0.8086–0.8138), parity OK against 5c5748d1,
 cocoa checks 33/0/0. amd_format and fma_peak_bench stay red — V2 owns
 them.
+
+## 2026-09-01 — V2: the keystone (582ae833, fb7bd1de, 096a5f52, 228f57d2, be118d91, 2c2d93b2, 31844c7f, f61e8d8b)
+
+The capture-ABI chain, adopted in order. The probes tell the story:
+
+- two_caps PASS before and after (baseline).
+- agg_caps: pre-fix refused at launch -> post-keystone launched but read
+  zeroes -> PASS after the third piece below. Each stage was the recorded
+  upstream state, not a local regression.
+- tile_caps (MOCO-4045 regression probe) PASS.
+- pack_struct still red — and so is upstream's at 14f04041: their README
+  lists it "expected to pass with the kgen.offload.capture marker fix",
+  which does not exist in their tree at that commit. The byval hook fires
+  on the pointer capture as byval({}) (pointee opaque by LowerKGENToLLVM),
+  so the slot types device and the launch correctly refuses a stack
+  address. Recorded as the known remainder, with theirs.
+- rms_repro PASS (reroute not flipped; -I max/kernels/src needed).
+
+What the keystone needed here, beyond their diff — three discoveries:
+
+1. Our hoisting pass had to GO. It moved captured pointers to trailing
+   buffer params, reordering the signature away from the launcher's dense
+   arg order (everything bound one slot off; agg_caps read the +bias
+   constant alone). Upstream removed their copy for the 31-buffer-slot
+   reason; the reorder hazard is a stronger one. deviceizeCapturedPointers
+   is now their version verbatim: extractvalue rootsAreBuffer walk with
+   select/phi, and the inttoptr round trip — our addrspacecast reasoning
+   was an AMDGCN-path constraint that does not apply to AIR, where Apple's
+   own golden samples contain zero addrspacecasts.
+2. VegaRTMetal_launch needed 31029ad (reflection authoritative for
+   compiler-generated kernels) — never ported because the file is renamed.
+   The old flags-win rule bound capture pointer slots as bytes; the stdlib
+   flags captures False ("raw values, never device buffers" — a CUDA truth)
+   on both forks. Now: fromMTLB kernels take reflection as the contract,
+   flags checked not obeyed; MSL kernels take either; no-slot falls back to
+   flags then the registry. VEGART_TRACE_ARGS prints the slot table and
+   each binding decision (this debug run was built with it; it stays).
+3. MOCO-4045 is the ClosureEmitter gate alone — the pack explosion into
+   per-member args is the convention path both forks share, and it is
+   CORRECT once the runtime classifies slots from reflection.
+
+Also landed: the rewritten collectives (clamp, not early return) — 20/20
+stable loop; matchParams/sortValueUses hardening; the SCCP uninitialized
+lattice fix; the KGEN_DUMP_CALL_TYPES differ.
+
+Gates: collectives 20/20, matmul 0.809 ms / 2655 GFLOP/s (baseline noise),
+overload test green, parity OK against 5c5748d1, cocoa 33/0/0. Goldens
+refreshed: matmul .pre.ll BYTE-IDENTICAL (no codegen drift where source
+did not change), barrier differs only through its own source change.
+
+Known-reds, re-diagnosed and NOT owned by this range: test_amd_format is a
+host float-formatting function swept into device compilation (generic-deref
+rule correctly refuses it; fork-side selection issue), and fma_peak_bench
+dies at SC compilation ("call to an undefined label") — the convergent-
+barrier work it resembles is already ours (54391a96); this is a different
+defect in the emitted AIR that Apple's compiler rejects.
