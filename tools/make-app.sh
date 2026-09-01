@@ -263,19 +263,14 @@ if [ -f "$ROOT/tools/roast.icns" ]; then
 fi
 
 # ── signing ────────────────────────────────────────────────────────────────
-# Ad-hoc, and deep: an unsigned bundle on Apple Silicon will not launch at
-# all, and every nested Mach-O needs its own signature. This is not
-# notarisation -- someone downloading the .dmg still has to allow it once in
-# System Settings -- but it is the difference between "asks permission" and
-# "is killed on sight".
+# NONE here, deliberately. This bundle is signed and notarised on another
+# machine that holds the identity; an ad-hoc signature from here would be
+# replaced anyway, and leaving every Mach-O unsigned keeps the signing Mac's
+# `codesign --force --deep` the first and only signature applied. On Intel an
+# unsigned bundle still launches (it warns rather than kills), so local smoke
+# runs are unaffected.
 echo "== signing =="
-if codesign --force --deep --sign - --timestamp=none "$APP" 2>/dev/null; then
-  codesign --verify --deep "$APP" 2>/dev/null \
-    && echo "   ad-hoc signed and verified" \
-    || echo "   WARNING: signed but verification failed"
-else
-  echo "   WARNING: could not sign -- the app may not launch"
-fi
+echo "   skipped: signed and notarised on the release Mac"
 
 echo
 echo "$APP ($(du -sh "$APP" | cut -f1))"
@@ -304,11 +299,9 @@ so cmd-B builds and cmd-R runs with nothing else installed. The Python menu
 creates one environment per project under Application Support and runs pip
 inside it. The Examples menu opens the projects it ships with.
 
-First launch: macOS will refuse an app it has not seen before. Right-click
-Roast and choose Open, or allow it in System Settings > Privacy & Security.
-This build is ad-hoc signed, not notarised.
-
-Requires Apple Silicon and macOS 15 or later.
+Requires an Intel Mac (x86-64) and macOS 14 or later. Built on a
+Mac Pro (2019) with a Radeon Pro Vega II; the GPU toolchain targets
+Metal on AMD.
 TXT
 
 rm -f "$DMG"
