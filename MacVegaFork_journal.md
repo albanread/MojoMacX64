@@ -3005,3 +3005,90 @@ regression, batching intact.
 Also standing from V2: the VegaRT-side hoisted-capture binding loop is now
 dead code (the compiler no longer emits __vega_cap_ params); left in place,
 to be removed with the next AsyncRT sync that touches loadFunction.
+
+## 2026-09-01 — V4: Cocoa P1–P2, keyword arguments and construction (d933d0cc, e4f30224)
+
+Tests ported first and confirmed failing, then the code, in order:
+
+- P1 (d933d0cc): `__call_kw_param__`, selectors assembled in SQL
+  (COCOAKB_PARTS_*), KGENAttrs, ExprNodes, stdlib typed/_cocoakb.
+  kwargs_call_test FAIL->PASS; must_fail_kwarg_label rejected at comptime.
+- P2 (e4f30224): `__init_kw_param__`, FACTORY vs INIT forms
+  (COCOAKB_INIT_*), factory wins on both-exists. kwargs_init_test
+  FAIL->PASS; must_fail_kwarg_init rejected.
+
+The CocoaKBDatabase hunks landed by hand (the file is WHOLEFILE-allowlisted
+for the _x64 ABI tables; the two new hunk families — parts and init — are
+ABI-neutral SQL and match theirs verbatim; kMsgSendVariantSQL/kSelectorVariantSQL
+untouched). run-cocoa-checks.sh grows the two must-fails, line-continued to
+match our wrapper's formatting.
+
+Parity is TRANSIENTLY red on exactly two surfaces: typed.mojo (we now match
+upstream at e4f30224, ahead of parity-base 5c5748d1) and the four new s5
+files (absent at the base). Both resolve at the closeout bump to 14f04041;
+nothing was allowlisted to hide them.
+
+Gate: 36 passed, 0 failed, 0 not ported (the runner's one "failed" line is
+the parity check itself). The ABI oracle is untouched by this sprint.
+
+## 2026-09-01 — V5: Cocoa P3–P5, the let warning, KB timing (200c9b87, 52175963, 9c8129b5, 432df43f, 14f04041)
+
+The five commits all build on the same files, so this sprint took the
+files whole at 14f04041 (verified zero divergence against our P1+P2
+state first: ExprNodes, KGENAttrs, the KB header, typed.mojo,
+_cocoakb.mojo, CocoaCompletion) and hand-merged only what genuinely
+diverges:
+
+- CocoaKBDatabase.cpp: reconstructed from theirs with BOTH x64 regions
+  spliced back. The first splice missed the selector-keyed variant
+  queries — struct_ret_test crashed on visibleFrame (32-byte CGRect,
+  database correctly says objc_msgSend_stret; their SQL answers the
+  arm64 constant) and abi_oracle failed with it. Restoring
+  kSelectorVariantSQL/ArgClasses/RetClass to method_abi_x64 fixed both.
+  The lesson is already in the allowlist header: the ABI queries are
+  the guarded holes; a merge that touches this file must re-check all
+  FIVE x64 query families, not just the two with comment banners.
+- run-cocoa-checks.sh: three new must-fails (kwarg_string,
+  property_ro) in our line-continued formatting.
+- Their parser suite needed two things we did not have:
+  test-packages/std/objc/__init__.mojo (the stub kgen-translate
+  resolves std.objc against in lit) and the updated decls_errors.mojo
+  (classes are legal now; the old expected-error is stale).
+
+Gates: cocoa 38 passed / 0 failed / 0 not ported (runner's one "failed"
+line is the transient parity check). Parser lit suite 356 passed,
+0 failed, 8 unresolved — the *_vega class tests have no RUN lines and
+run through the cocoa checks instead; unchanged from before the sprint.
+GPU suite and matmul re-checked clean (AIR files untouched by V5).
+MODULAR_COCOAKB_TIMING works (281 reads / 68.5 ms on a kwargs build);
+timing_session.py ported verbatim.
+
+## 2026-09-01 — V6: the IDE surface (c05675d8, 82709903, 2600bf5b, f5d8cbd5, 1f738fed)
+
+All five ide/ commits applied in order; four went clean, 2600bf5b's
+roast hunks did not (we skipped the superseded per-file merge,
+8ce0c824, so our tree had the original whole-folder code where the
+patch expected the intermediate state). The end-state regions were
+taken whole instead: _merge_new_examples + _trees_equal + _move_tree +
+_refresh_changed_examples + the marker helpers + migrate_user_space.
+Ordering deviation stands as documented in ADOPTION_SPRINTS.md.
+
+Verified, windowless:
+
+- every changed file compiles (roast, lsp, build, dap, gridview);
+- build_test OK (navigable note: lines);
+- lsp_test 14/14 against the freshly built mojo-lsp-server — needs
+  MODULAR_MOJO_MAX_IMPORT_PATH (stdlib, max, kernels) AND
+  MODULAR_MOJO_MAX_COCOAKB_PATH; without the second, the cocoa.sqlite
+  completions case fails with count 0;
+- dap_test's protocol half green (breakpoint set/bind/clear, launch,
+  death, relaunch bookkeeping; 40 OK against a --debug-level full
+  --no-optimization program). The live stop-detail assertions need a
+  real debugger attach, and developer-mode macOS puts an authorization
+  dialog in front of that — check-ide gates them behind
+  ROAST_CHECK_DEBUGGER=0 for exactly this reason. Left for a human at
+  the keyboard, not adjudicated here.
+
+Dist rebuilt end to end with the adopted toolchain (make-dist clean,
+1.0G). The Roast UI lifecycle (check-ide's window half) also needs a
+human; not attempted.
