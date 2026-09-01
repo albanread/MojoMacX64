@@ -3122,3 +3122,50 @@ by design.
 
 Adoption commits: abedb34b (V0 baseline), a4e717d7 (V1), 77814b0f
 (V2), 91c4c7da (V3), caa71a1c (V4), db5632e6 (V5), 39f831dd (V6).
+
+## 2026-09-01 — Post-adoption regression + performance vs the oracle
+
+Regression (all green): parity OK against 14f04041; cocoa 39/0/0; GPU
+suite barrier/sum/prefix/arch/overload-symbols PASS; capture-abi probes
+two_caps/agg_caps/tile_caps PASS; lifetime_stress clean.
+
+Performance, oracle-canonical benches (vendored copies restored
+byte-identical to /Volumes/S/oracles first — ours had drifted: reps 3
+vs 5, FMA sweep short of 64 chains). Five runs each, medians:
+
+| bench | shape | oracle med | now | delta |
+|---|---|---:|---:|---:|
+| matmul_sram | 512³ | 759.5 | 1065.0 | +40.2% |
+| matmul_sram | 1024³ | 1385.1 | 1639.8 | +18.4% |
+| matmul_sram | 2048³ | 1728.6 | 1770.9 | +2.4% |
+| matmul_sram | ragged 513 | 705.5 | 967.8 | +37.2% |
+| matmul_sram | ragged 1025 | 1340.4 | 1554.3 | +16.0% |
+| matmul_reg | 512³ | 740.2 | 1010.5 | +36.5% |
+| matmul_reg | 1024³ | 2353.0 | 2686.7 | +14.2% |
+| matmul_reg | 2048³ | 3367.8 | 3574.8 | +6.1% |
+| matmul_reg | ragged 513 | 770.0 | 1035.0 | +34.4% |
+| matmul_reg | ragged 1025 | 2025.4 | 2268.1 | +12.0% |
+| stream copy | GB/s | 340.7 | 467.7 | +37.3% |
+| stream scale | GB/s | 345.3 | 476.5 | +38.0% |
+| stream add | GB/s | 425.7 | 534.9 | +25.7% |
+| stream triad | GB/s | 428.9 | 536.7 | +25.1% |
+| fma chains=1 | GFLOP/s | 1199.8 | 1299.6 | +8.3% |
+| fma chains=64 | GFLOP/s | 12413.6 | 12951.5 | +4.3% |
+| launch default | µs | 5.0 | 4.8 | noise |
+| launch queued | µs | 22.3 | 22.6 | noise |
+| launch sync | µs | 89.7 | 84.6 | noise |
+
+Correctness: every matmul/stream shape EXACT on all five runs; FMA
+chain sweep clean; launch result verified in all three modes (every
+element exactly 520.0).
+
+Nothing regressed; the adopted range made everything faster, most in
+the small shapes (the launch-dominated rows the oracle itself flags as
+runtime measurements) and in the register-blocked kernel — consistent
+with the V1 legaliser + V2 deviceization changes touching exactly the
+address-space and lowering paths. The 2048³ rows — the oracle's
+designated comparison column — are +2.4%/+6.1%, i.e. the headline
+claims move by little and in the right direction.
+
+spikes/air_perf/launch_bench.mojo added: the oracle's launch instrument
+(512 guarded-add dispatches, 4x64 threads), checked in every mode.

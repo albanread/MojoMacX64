@@ -89,7 +89,7 @@ def matmul_sram(
 
 def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString) raises:
     comptime iters = 20
-    comptime reps = 3
+    comptime reps = 5
 
     var a_dev = ctx.enqueue_create_buffer[DType.float32](M * K)
     var b_dev = ctx.enqueue_create_buffer[DType.float32](K * N)
@@ -117,10 +117,15 @@ def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString)
     # measures throughput rather than per-launch latency, which is the honest
     # thing to quote for a kernel that would be run repeatedly. Synchronizing
     # inside the loop would fold queue round-trips into the kernel time.
-    # Best of `reps`, not the first measurement. A single timing on a laptop
-    # GPU picks up whatever else the machine was doing; the minimum is the
-    # closest thing to the kernel's own cost.
-    var gpu_ms = 1.0e30
+    # Report min, MEDIAN and max, not a single figure.
+    #
+    # Quoting one number invites reading noise as structure, and this benchmark
+    # has already done exactly that: an early best-of-3 run showed 512^3 slower
+    # than the near-identical ragged shape, and that got written up as
+    # power-of-two stride aliasing. It was not -- 1024^3 is equally a power of
+    # two and does not show it. The small shapes are simply the noisiest, and
+    # three reps were not enough to see that.
+    var samples = List[Float64]()
     for _ in range(reps):
         var g0 = perf_counter_ns()
         for _ in range(iters):
@@ -130,9 +135,19 @@ def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString)
                 block_dim=(tile_size, tile_size),
             )
         ctx.synchronize()
-        var ms = Float64(perf_counter_ns() - g0) / Float64(iters) / 1_000_000.0
-        if ms < gpu_ms:
-            gpu_ms = ms
+        samples.append(
+            Float64(perf_counter_ns() - g0) / Float64(iters) / 1_000_000.0
+        )
+    for i in range(len(samples)):
+        for j in range(i + 1, len(samples)):
+            if samples[j] < samples[i]:
+                var t = samples[i]
+                samples[i] = samples[j]
+                samples[j] = t
+    var lo_ms = samples[0]
+    var med_ms = samples[len(samples) // 2]
+    var hi_ms = samples[len(samples) - 1]
+    var gpu_ms = med_ms
 
     # Correctness on the SAME buffers that were just timed.
     var bad = 0
@@ -172,11 +187,16 @@ def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString)
         c_host.free()
 
     # 2*M*N*K flops for a matmul.
-    var gflops = (2.0 * Float64(M) * Float64(N) * Float64(K)) / (gpu_ms * 1.0e6)
+    var flops = 2.0 * Float64(M) * Float64(N) * Float64(K)
+    var g_lo = flops / (hi_ms * 1.0e6)      # slowest time -> lowest GFLOP/s
+    var g_med = flops / (med_ms * 1.0e6)
+    var g_hi = flops / (lo_ms * 1.0e6)
+    var spread = 100.0 * (hi_ms - lo_ms) / med_ms
 
     print(
         label, " M=", M, " N=", N, " K=", K,
-        " | gpu=", gpu_ms, "ms  gflops=", gflops,
+        " | gflops min/med/max=", g_lo, "/", g_med, "/", g_hi,
+        "  spread=", spread, "%",
         "  cpu=", cpu_ms, "ms  speedup=",
         (cpu_ms / gpu_ms) if cpu_ms > 0.0 else 0.0, "x",
         " | ", "EXACT" if bad == 0 else "WRONG",

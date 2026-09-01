@@ -113,7 +113,7 @@ def matmul_reg(
 
 def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString) raises:
     comptime iters = 20
-    comptime reps = 3
+    comptime reps = 5
 
     var a_dev = ctx.enqueue_create_buffer[DType.float32](M * K)
     var b_dev = ctx.enqueue_create_buffer[DType.float32](K * N)
@@ -133,7 +133,7 @@ def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString)
     )
     ctx.synchronize()
 
-    var gpu_ms = 1.0e30
+    var samples = List[Float64]()
     for _ in range(reps):
         var g0 = perf_counter_ns()
         for _ in range(iters):
@@ -143,9 +143,11 @@ def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString)
                 block_dim=(BN // TN, BM // TM),
             )
         ctx.synchronize()
-        var ms = Float64(perf_counter_ns() - g0) / Float64(iters) / 1_000_000.0
-        if ms < gpu_ms:
-            gpu_ms = ms
+        samples.append(
+
+            Float64(perf_counter_ns() - g0) / Float64(iters) / 1_000_000.0
+
+        )
 
     var bad = 0
     with c_dev.map_to_host() as h:
@@ -153,10 +155,44 @@ def bench_shape[M: Int, N: Int, K: Int](ctx: DeviceContext, label: StaticString)
             if h[i] != Float32(K):
                 bad += 1
 
-    var gflops = (2.0 * Float64(M) * Float64(N) * Float64(K)) / (gpu_ms * 1.0e6)
+    # Five reps, min/median/max and spread -- matching matmul_sram_bench.
+
+    # A single figure from three reps is what produced a confidently wrong
+
+    # conclusion about 512^3 on the M4 Max; the spread is what makes such a
+
+    # reading obviously unsafe.
+
+    for i in range(len(samples)):
+
+        for j in range(i + 1, len(samples)):
+
+            if samples[j] < samples[i]:
+
+                var t = samples[i]
+
+                samples[i] = samples[j]
+
+                samples[j] = t
+
+    var lo_ms = samples[0]
+
+    var med_ms = samples[len(samples) // 2]
+
+    var hi_ms = samples[len(samples) - 1]
+
+    var gpu_ms = med_ms
+
+
+    var flops = 2.0 * Float64(M) * Float64(N) * Float64(K)
+    var g_lo = flops / (hi_ms * 1.0e6)
+    var g_med = flops / (med_ms * 1.0e6)
+    var g_hi = flops / (lo_ms * 1.0e6)
+    var spread = 100.0 * (hi_ms - lo_ms) / med_ms
     print(
         label, " M=", M, " N=", N, " K=", K,
-        " | gpu=", gpu_ms, "ms  gflops=", gflops,
+        " | gflops min/med/max=", g_lo, "/", g_med, "/", g_hi,
+        "  spread=", spread, "%",
         " | ", "EXACT" if bad == 0 else "WRONG",
         "" if bad == 0 else String(bad),
     )

@@ -21,7 +21,9 @@
 #   2. whether the accumulators stay in REGISTERS
 #   3. how well independent chains are INTERLEAVED to cover FMA latency
 #
-# CHAINS is swept, because the shape of the curve is the diagnosis. A backend
+# CHAINS is swept, because the shape of the curve is the diagnosis. Sweep far
+# enough that it FLATTENS: a run that stops while still rising has measured a
+# point on the curve, not the peak. A backend
 # that schedules well rises with CHAINS and then flattens at the point where
 # FMA latency is covered. One that spills falls off as CHAINS grows. One that
 # does not unroll never gets near peak at any width.
@@ -127,3 +129,8 @@ def main() raises:
         bench[8](ctx)
         bench[16](ctx)
         bench[32](ctx)
+        # Extended past 32 because on both machines measured so far the curve
+        # is still climbing there -- +17% from 16 to 32 on the M4 Max, +12.9%
+        # on the Vega II. A sweep that stops while it is still rising reports
+        # a number that is not the peak and invites it being quoted as one.
+        bench[64](ctx)
