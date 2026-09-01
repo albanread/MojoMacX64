@@ -45,6 +45,7 @@
 #include "mlir/IR/Location.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -69,6 +70,29 @@ namespace M::KGEN {
 namespace {
 
 constexpr const char *kAirTriple = "air64-apple-macosx14.2.0";
+
+/// A filesystem-safe stem for retained artifacts, keyed on the module name.
+///
+/// Under SplitStrategy::PerExported each module is one kernel, so the module
+/// name is what keeps one kernel's retained .ll/.air/.metallib from
+/// overwriting another's. The fixed names this replaces meant the LAST kernel
+/// of a multi-kernel build silently won, and the survivor could be a kernel
+/// that passed while a different one failed.
+static std::string artifactStem(llvm::StringRef name) {
+  std::string stem;
+  for (char c : name) {
+    if (llvm::isAlnum(c) || c == '_' || c == '-' || c == '.')
+      stem += c;
+    else
+      stem += '_';
+  }
+  if (stem.empty() || stem == "." || stem == "..")
+    stem = "kernel";
+  // A leading '.' hides the file; retained artifacts are for looking at.
+  if (stem[0] == '.')
+    stem[0] = '_';
+  return stem;
+}
 
 //===----------------------------------------------------------------------===//
 // Builtin shims: the stdlib emits calls to functions named
@@ -921,6 +945,10 @@ std::optional<std::string> verifyBeforeEmit(llvm::Module &m,
 //     does not exist inside the callee.
 //
 // Inline first and the whole question stops arising.
+//
+// (This fork inlines at the very start of legalizeModule, so the second
+// lowerThreeWayCompares call upstream needs after its mid-pipeline inliner
+// has no equivalent here: nothing inlines after this point.)
 void inlineInternalHelpers(llvm::Module &m) {
   for (llvm::Function &fn : m)
     if (!fn.isDeclaration() && fn.hasLocalLinkage()) {
@@ -942,6 +970,58 @@ void inlineInternalHelpers(llvm::Module &m) {
   mpm.run(m, mam);
 }
 
+/// Expand `llvm.scmp` / `llvm.ucmp` into selects. AIR has no three-way compare
+/// instruction and no runtime function for one.
+///
+/// This is not something a kernel author writes. InstCombine SYNTHESISES it
+/// from every ordinary spelling of "which of these two is bigger" -- the
+/// `a < b ? -1 : (a > b ? 1 : 0)` chain, and `zext(a > b) - zext(b > a)` alike
+/// -- so source that never mentions a three-way compare acquires one during
+/// optimisation. It is valid LLVM, so the verifier passes it, and every check
+/// in this backend passes it too; it surfaces at the Apple reader as an
+/// undefined symbol named `llvm.scmp.i32.i64`, which identifies neither the
+/// function it is in nor anything the author typed. Othello's Monte-Carlo
+/// kernel hit exactly this, and the workaround in its source -- writing the
+/// winner test as `Int(b > w) * 2 - Int(b != w)` -- exists only because of it.
+///
+/// Selects rather than the subtraction of two zexts, deliberately: that
+/// subtraction is the canonical shape InstCombine matches, so emitting it here
+/// would invite the fold straight back if any later pass runs it.
+void lowerThreeWayCompares(llvm::Module &m) {
+  llvm::SmallVector<llvm::CallInst *, 8> work;
+  for (llvm::Function &fn : m)
+    for (llvm::BasicBlock &bb : fn)
+      for (llvm::Instruction &inst : bb)
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+          if (llvm::Function *callee = call->getCalledFunction())
+            if (callee->getIntrinsicID() == llvm::Intrinsic::scmp ||
+                callee->getIntrinsicID() == llvm::Intrinsic::ucmp)
+              work.push_back(call);
+
+  for (llvm::CallInst *call : work) {
+    bool isSigned =
+        call->getCalledFunction()->getIntrinsicID() == llvm::Intrinsic::scmp;
+    llvm::Value *lhs = call->getArgOperand(0);
+    llvm::Value *rhs = call->getArgOperand(1);
+    // The result width is independent of the operand width -- `llvm.scmp.i32.i64`
+    // compares two i64s and answers in i32 -- so every constant below is built
+    // from the RESULT type and never from the operands.
+    llvm::Type *resTy = call->getType();
+    llvm::IRBuilder<> b(call);
+    llvm::Value *gt =
+        isSigned ? b.CreateICmpSGT(lhs, rhs) : b.CreateICmpUGT(lhs, rhs);
+    llvm::Value *lt =
+        isSigned ? b.CreateICmpSLT(lhs, rhs) : b.CreateICmpULT(lhs, rhs);
+    llvm::Value *below = b.CreateSelect(
+        lt, llvm::ConstantInt::getSigned(resTy, -1),
+        llvm::ConstantInt::get(resTy, 0));
+    llvm::Value *res =
+        b.CreateSelect(gt, llvm::ConstantInt::get(resTy, 1), below);
+    call->replaceAllUsesWith(res);
+    call->eraseFromParent();
+  }
+}
+
 llvm::Error legalizeModule(llvm::Module &m) {
   llvm::LLVMContext &c = m.getContext();
   m.setTargetTriple(llvm::Triple(kAirTriple));
@@ -953,6 +1033,10 @@ llvm::Error legalizeModule(llvm::Module &m) {
   // Both clean up after the address-space retyping above.
   refreshOverloadedMemIntrinsics(m);
   dropNoOpAddrSpaceCasts(m);
+  // Inlined helpers are already folded in by inlineInternalHelpers above, so
+  // no second pass after an inliner is needed here (unlike upstream, whose
+  // inliner runs mid-pipeline).
+  lowerThreeWayCompares(m);
 
   // Metal has no 64-bit floats anywhere (MSL has no `double`); emitting the
   // type produces bitcode the AIR reader rejects opaquely. Diagnose cleanly.
@@ -1215,6 +1299,13 @@ protected:
 public:
   void emitBitcode(llvm::Module &module,
                    llvm::raw_pwrite_stream &os) const override {
+    // Deliberately NOT legalized. emitBitcode serves the --emit bitcode views
+    // (EmitAs::LLVM_BITCODE / LLVM_OPT_BITCODE in ObjectCompiler.cpp), whose
+    // point is to show the module as the pipeline produced it; the
+    // reader-compatible AIR artifact is emitObject's metallib alone. Running
+    // legalizeModule here as well would also corrupt any module that later
+    // goes through emitObject: it is not idempotent (each run appends another
+    // !air.kernel operand per kernel).
     M::KGEN::LLVM::WriteBitcode17ToFile(module, os,
                                /*ShouldPreserveUseListOrder=*/false,
                                /*Index=*/nullptr, /*GenerateHash=*/false,
@@ -1225,7 +1316,8 @@ public:
                                   EmitContext &ctx) const override {
     // Legalized textual IR: the debugging/`--emit=asm` view of the AIR.
     if (llvm::Error err = legalizeModule(module))
-      return Error("AIR legalization failed");
+      return Error("AIR legalization failed: " +
+                   llvm::toString(std::move(err)));
     WriteableBufferRef buf = WriteableBuffer::get();
     module.print(*buf, nullptr); // WriteableBuffer is a raw_pwrite_stream
     return buf;
@@ -1234,7 +1326,8 @@ public:
   ErrorOr<BufferRef> emitObject(llvm::Module &module,
                                 EmitContext &ctx) const override {
     if (llvm::Error err = legalizeModule(module))
-      return Error("AIR legalization failed");
+      return Error("AIR legalization failed: " +
+                   llvm::toString(std::move(err)));
 
     // Gate: invalid IR must not reach the encoder. Downstream it is reported
     // only as "Invalid record", or it survives every file-level check and
@@ -1242,10 +1335,33 @@ public:
     // shared by a dozen unrelated defects. VEGA_AIR_NO_VERIFY=1 downgrades
     // this to a warning if it ever blocks work it should not.
     if (auto bad = verifyBeforeEmit(module, "AIR legalization")) {
+      // Keep the rejected module for postmortem; the gate is the diagnosis.
+      if (const char *keep = ::getenv("VEGA_KEEP_AIR")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream dbg(std::string(keep) + "/" +
+                                     artifactStem(module.getName()) +
+                                     ".rejected.ll",
+                                 ec);
+        if (!ec)
+          module.print(dbg, nullptr);
+      }
       if (::getenv("VEGA_AIR_NO_VERIFY"))
         llvm::errs() << "[air-verify] " << *bad << "\n";
       else
         return Error(*bad);
+    }
+
+    // Retained artifacts are named per kernel (see artifactStem):
+    // VEGA_KEEP_AIR=<dir> collects <kernel>.pre.ll here -- the canonical
+    // IR as legalized, before the LLVM-17 downgrade pipeline -- then
+    // <kernel>.post.ll after it, and <kernel>.air / <kernel>.metallib below.
+    std::string stem;
+    if (const char *keep = ::getenv("VEGA_KEEP_AIR")) {
+      stem = artifactStem(module.getName());
+      std::error_code ec;
+      llvm::raw_fd_ostream dbg(std::string(keep) + "/" + stem + ".pre.ll", ec);
+      if (!ec)
+        module.print(dbg, nullptr);
     }
 
     // Downgrade modern IR constructs to what the LLVM-17-era AIR reader
@@ -1278,19 +1394,15 @@ public:
       mpm.run(module, mam);
     }
 
-    // Debug hatch: dump post-pass text (after MetalAIRPass/PointerRewriter).
+    // Post-pipeline view, immediately before bitcode serialization: after
+    // LLVMIRDowngradePass + PointerRewriter. Distinct from .pre.ll above;
+    // these two used to be written at this same point under different
+    // names, so the "pre" file was a copy of the post one and neither
+    // survived a multi-kernel build.
     if (const char *keep = ::getenv("VEGA_KEEP_AIR")) {
       std::error_code ec;
-      llvm::raw_fd_ostream dbg(std::string(keep) + "/vega-kernel.post.ll", ec);
-      if (!ec)
-        module.print(dbg, nullptr);
-    }
-
-    // Debug hatch: dump the legalized module as text before encoding, so a
-    // module the reader rejects can still be inspected.
-    if (const char *keep = ::getenv("VEGA_KEEP_AIR")) {
-      std::error_code ec;
-      llvm::raw_fd_ostream dbg(std::string(keep) + "/vega-kernel.pre.ll", ec);
+      llvm::raw_fd_ostream dbg(std::string(keep) + "/" + stem + ".post.ll",
+                               ec);
       if (!ec)
         module.print(dbg, nullptr);
     }
@@ -1307,19 +1419,27 @@ public:
                                           /*GenerateHash=*/false,
                                           /*ModHash=*/nullptr);
     }
-    llvm::SmallString<128> llPath, libPath;
-    if (llvm::sys::fs::createTemporaryFile("vega-kernel", "air", llPath))
+    llvm::SmallString<128> airPath, libPath;
+    if (llvm::sys::fs::createTemporaryFile("vega-kernel", "air", airPath))
       return Error("failed to create temporary .air file");
     if (llvm::sys::fs::createTemporaryFile("vega-kernel", "metallib", libPath))
       return Error("failed to create temporary .metallib file");
     {
       std::error_code ec;
-      llvm::raw_fd_ostream out(llPath, ec);
+      llvm::raw_fd_ostream out(airPath, ec);
       if (ec)
         return Error("failed to open temporary .air for writing");
       // WriteBitcode17ToFile emits the bitcode wrapper header itself.
       out.write(bc.data(), bc.size());
     }
+
+    // Retain the .air before xcrun touches it: the temp file is removed the
+    // moment packing succeeds or fails, which was exactly the one moment the
+    // copy used to be made -- a reader that rejects the bitcode (sometimes
+    // including modern LLVM's own; writer bugs exist) left nothing to look at.
+    if (const char *keep = ::getenv("VEGA_KEEP_AIR"))
+      llvm::sys::fs::copy_file(airPath,
+                               (std::string(keep) + "/" + stem + ".air"));
 
     llvm::ErrorOr<std::string> xcrun = llvm::sys::findProgramByName("xcrun");
     if (!xcrun)
@@ -1328,7 +1448,7 @@ public:
     if (llvm::sys::fs::createTemporaryFile("vega-metal", "err", errPath))
       return Error("failed to create temporary stderr file");
     llvm::SmallVector<llvm::StringRef, 12> args = {
-        *xcrun, "-sdk", "macosx", "metallib", llPath, "-o", libPath};
+        *xcrun, "-sdk", "macosx", "metallib", airPath, "-o", libPath};
     std::optional<llvm::StringRef> redirects[3] = {
         std::nullopt, std::nullopt, llvm::StringRef(errPath)};
     std::string errMsg;
@@ -1340,21 +1460,23 @@ public:
         toolErr = (*buf)->getBuffer().str();
       llvm::sys::fs::remove(errPath);
       llvm::sys::fs::remove(libPath);
-      // Keep the rejected .ll for postmortem.
+      // Keep the rejected .air for postmortem; the error names its path.
       return Error(Twine("xcrun metallib failed (rc=") + Twine(rc) +
-                   ") on " + llPath + ": " + toolErr + errMsg);
+                   ") on " + airPath + ": " + toolErr + errMsg);
     }
     llvm::sys::fs::remove(errPath);
 
-    // Debug escape hatch: VEGA_KEEP_AIR=<dir> keeps the .ll and .metallib.
-    if (const char *keep = ::getenv("VEGA_KEEP_AIR")) {
-      llvm::sys::fs::copy_file(llPath,
-                               (std::string(keep) + "/vega-kernel.air"));
-      llvm::sys::fs::copy_file(
-          libPath, (std::string(keep) + "/vega-kernel.metallib"));
-    }
+    // Retained metallib, same per-kernel stem as the .air/.ll artifacts.
+    if (const char *keep = ::getenv("VEGA_KEEP_AIR"))
+      llvm::sys::fs::copy_file(libPath,
+                               (std::string(keep) + "/" + stem + ".metallib"));
     auto libBufOr = llvm::MemoryBuffer::getFile(libPath);
-    llvm::sys::fs::remove(llPath);
+    if (!libBufOr) {
+      llvm::sys::fs::remove(libPath);
+      return Error("failed to read packed metallib");
+    }
+    llvm::sys::fs::remove(airPath);
+    llvm::sys::fs::remove(libPath);
     if (!libBufOr) {
       llvm::sys::fs::remove(libPath);
       return Error("failed to read packed metallib");

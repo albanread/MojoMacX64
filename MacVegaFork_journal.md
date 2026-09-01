@@ -2889,3 +2889,38 @@ cannot JIT these — the VegaRT symbols only link on `build`):
   228f57d2 owns it.
 - spikes/matmul — **0.81 ms** at 1024³, **~2650 GFLOP/s**, stable across
   runs (0.8086–0.8138 ms).
+
+## 2026-09-01 — V1: AIR legaliser hygiene + retained artifacts (f23d83e6, 6ba5ad4c, 00dba51f, bbd8b4ea)
+
+One adopt commit, upstream order held. What ported, what did not, and why:
+
+- f23d83e6 (scmp/ucmp → selects) — whole. Our pipeline inlines at the START
+  of legalizeModule, so upstream's second call after its mid-pipeline
+  inliner has no equivalent here; one call after dropNoOpAddrSpaceCasts.
+  The `three-way-compare` legality rule fails closed, as theirs does.
+- 6ba5ad4c (retained artifacts) — all but two hunks. VEGA_KEEP_AIR keeps
+  the fork's env name (APPLEGPU_KEEP_AIR is theirs); per-kernel
+  <stem>.{pre,post}.ll/.air/.metallib/.rejected.ll replace the fixed
+  vega-kernel.* names, .pre.ll now precedes the downgrade pipeline (the
+  old pre/post pair were written at the same point — identical files, the
+  exact bug their commit message describes). Legalization errors now
+  carry llvm::toString. The mixed-target-cpu diagnosis does not apply:
+  this fork has exactly one target and strips target-cpu outright.
+- 00dba51f (alloca-privacy store guard, splitI64Shuffle stranded decls) —
+  applied clean onto AirLegality.cpp.
+- bbd8b4ea + the test itself — test_air_overload_symbols.mojo ported IN
+  SHAPE: theirs mixes simdgroup_matrix MMA signatures and targets
+  apple-m4; this card has no simdgroup_matrix (measured, s1-metal-smoke)
+  and the fork stripped that naming machinery. Ours mixes
+  shuffle_xor/sum signatures across (f16,w4)/(f16,w8)/(f32,w1)/(i32,w1)
+  — the same one-stem-many-signatures property against mangleAirOps.
+
+Goldens: spikes/air-golden/ holds the retained artifacts for the kernel
+set at this commit (barrier, sum/prefix via the split module, matmul).
+Any later AIR-touching commit diffs against these; an unexplained diff is
+a regression, an explained one updates them in the same commit.
+
+Gates: kernel suite PASS (barrier/sum/prefix/arch), matmul 0.812 ms /
+2644 GFLOP/s (baseline 0.8086–0.8138), parity OK against 5c5748d1,
+cocoa checks 33/0/0. amd_format and fma_peak_bench stay red — V2 owns
+them.
