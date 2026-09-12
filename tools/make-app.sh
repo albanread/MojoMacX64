@@ -65,6 +65,12 @@ echo "== Roast.app =="
 rm -rf "$APP"
 mkdir -p "$C/MacOS" "$C/Resources"
 
+# The distribution ships source trees COPIED from this repository -- the
+# stdlib, the examples, the IDE's own source. Refresh them before packing,
+# so this bazel-free path can never ship a fresh Roast binary beside stale
+# source.
+"$ROOT/tools/sync-dist-sources.sh" "$D" | sed 's/^/   /'
+
 # ── the toolchain ──────────────────────────────────────────────────────────
 # --delete-excluded as well as --delete, so an include/ left by an earlier
 # run cannot survive into a bundle that is supposed to be without one.

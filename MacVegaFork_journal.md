@@ -3169,3 +3169,45 @@ claims move by little and in the right direction.
 
 spikes/air_perf/launch_bench.mojo added: the oracle's launch instrument
 (512 guarded-add dispatches, 4x64 threads), checked in every mode.
+
+## 2026-09-12 — W2: the IDE reads as calls, and the tools hold it there
+
+The nine-commit ide wave (1187142b..c75a88e3 + 427c9d15) plus the tools
+that gate it. msg_send count in ide/: 111 -> 2 (both dead imports,
+upstream's count; the other five grep hits are LSP test fixtures).
+
+- roast.mojo taken WHOLESALE at 427c9d15 (the wave's final state; our V6
+  marker-helpers block was upstream content verbatim, now in their
+  position). All other ide files byte-identical after their patches.
+- 4f525bda's stdlib hunks (nsenum + foundation) came along — the wave's
+  roast needs it; the example hunks stay deferred with W6.
+- GOTCHA that cost an hour: the compiler loads std from the PRECOMPILED
+  vega-sdk/pkg/std.mojoc (symlink into bazel-bin), not the source tree.
+  Every stdlib edit needs `//mojo/stdlib/std:std` rebuilt or the driver
+  keeps answering from the stale package.
+- check-examples.sh ported with three fork adaptations, each the same
+  class as check-dist's recorded lessons: the ratchet re-baselined at 204
+  (theirs holds 0 post-P6; ours only ever moves down), macOS has no
+  `timeout` (perl-alarm shim; 142 counts as 124), `env` cannot invoke a
+  shell function (inline perl in headless), and bifurcation is W6
+  (operators stands in).
+- 7417ae40's sync-dist-sources.sh adapted (dist/MojoMacX64, both release
+  paths call it); make-dist's copied-tree blocks delegated to it.
+- 97ede903 cherry-picked: BUILDING.md, the typed.mojo one-liner. Its
+  mojo-build hunks were already ours (513f4024 made the same fix); its
+  AsyncRT/CocoaKB/Air hunks ride W4/W5 commits and land with them.
+
+Gates: roast/lsp/build/dap compile; build_test OK; lsp_test OK against
+the fresh server; dap protocol half green; check-examples 13 pass /
+0 fail with the ratchet held.
+
+## 2026-09-12 — W3: geometry, bare-String bridging, real GPU tan/atan/atan2
+
+4d92e327 (Metal geometry into std.objc), aecf8881 (bare Strings bridge in
+positional calls and property writes), 877a7c3d (tan/atan via llvm.air.*
+intrinsics, atan2 as atan(y/x)+quadrant) — all three applied clean, as
+the review predicted. std package rebuilt (see W2's gotcha).
+
+Gates: math-smoke on the GPU (tan+atan+atan2 vs CPU, 1e-5) OK; cocoa
+38/0/0 (the one "failed" line is the transient parity check — std.objc
+files are ahead of base again, resolves at closeout); ratchet still 204.

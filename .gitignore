@@ -191,3 +191,7 @@ spikes/**/*.o
 vega-sdk/lib/mojo/
 .components/
 .components-v3/
+
+# fern writes beside its working directory, so running it from the repo
+# root drops one here too.
+/fern.png

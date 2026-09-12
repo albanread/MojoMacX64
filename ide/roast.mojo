@@ -15,6 +15,7 @@ from std.objc import (
     ObjCClass,
     ObjCObject,
     msg_send,
+    nsenum,
     nsstring,
     autoreleasepool,
     IMP1,
@@ -90,6 +91,16 @@ comptime P = OpaquePointer[MutUntrackedOrigin]
 # See the IMP*Obj note in std/objc/classes.mojo.
 comptime NIL = 0
 
+# Key-equivalent modifier masks. These were spelled 0x20000 | 0x100000 at nine
+# menu items; the SDK has names for them and nsenum reads them from it.
+comptime KEY_SHIFT_CMD = nsenum["NSEventModifierFlagShift"]() | nsenum[
+    "NSEventModifierFlagCommand"
+]()
+comptime KEY_CTRL = nsenum["NSEventModifierFlagControl"]()
+comptime KEY_CTRL_CMD = nsenum["NSEventModifierFlagControl"]() | nsenum[
+    "NSEventModifierFlagCommand"
+]()
+
 
 # Geometry comes from gridview, which needs the same structs to do its
 # arithmetic. One declaration, not two that can drift.
@@ -109,6 +120,10 @@ comptime g_build_began = named_global["roast.build.began", Int]
 # write-only in this code, and an agent asking "what is happening" has
 # to be answered from somewhere.
 comptime g_status_text = named_global["roast.status.text", List[String]]
+# The toolchain tag this process last acted on. One element once seen;
+# the tick handler compares it against the `current` symlink so an install
+# under a running Roast is noticed rather than discovered.
+comptime g_toolchain_seen = named_global["roast.toolchain.seen", List[String]]
 comptime g_ticks = named_global["roast.ticks", Int]
 comptime g_autoclose = named_global["roast.autoclose", Int]
 comptime g_actions = named_global["roast.actions", Int]
@@ -223,7 +238,6 @@ comptime TB_FIND = "roast.find"
 
 def toolbar_ids() -> ObjCObject:
     """The toolbar's item identifiers, in bar order."""
-    let NSMutableArray = ObjCClass.lookup["NSMutableArray"]()
     let ids = Cls["NSMutableArray"]().array()
     for name in [
         String(TB_BUILD),
@@ -299,27 +313,27 @@ class RoastAppDelegate:
         try:
             var any = False
             with autoreleasepool():
-                let n = msg_send[Int, "NSArray", "count"](paths)
+                let list = Obj["NSArray"](paths.addr())
+                let n = list.count()
                 var i = 0
                 while i < n:
                     let one = ns_to_string(
-                        msg_send[ObjCObject, "NSArray", "objectAtIndex:"](
-                            paths, i
-                        )
+                        ObjCObject(list.objectAtIndex(i).id)
                     )
                     if open_path(one):
                         any = True
                     i += 1
             if any:
                 bring_to_front()
-            _ = msg_send[ObjCObject, "NSApplication", "replyToOpenOrPrint:"](
-                app, Int(0) if any else Int(2)
-            )
+            var reply = nsenum["NSApplicationDelegateReplyFailure"]()
+            if any:
+                reply = nsenum["NSApplicationDelegateReplySuccess"]()
+            _ = Obj["NSApplication"](app.addr()).replyToOpenOrPrint(reply)
         except:
             try:
-                _ = msg_send[
-                    ObjCObject, "NSApplication", "replyToOpenOrPrint:"
-                ](app, Int(2))
+                _ = Obj["NSApplication"](app.addr()).replyToOpenOrPrint(
+                    nsenum["NSApplicationDelegateReplyFailure"]()
+                )
             except:
                 pass
 
@@ -360,7 +374,7 @@ def console_sync():
     with autoreleasepool():
         let tv = ObjCObject(g_console()[])
         let text = build.output()
-        let have = g_console_shown()[]
+        var have = g_console_shown()[]
         if text.byte_length() < have:
             Obj["NSTextView"](tv.addr()).setString(nsstring(text).ptr())
         elif text.byte_length() > have:
@@ -438,13 +452,10 @@ def _bundle_toolchain() -> String:
     """
     try:
         with autoreleasepool():
-            let NSBundle = ObjCClass.lookup["NSBundle"]()
-            let main = msg_send[
-                ObjCObject, "NSBundle", "mainBundle", is_class=True
-            ](NSBundle.as_object())
-            if main.addr() == 0:
+            let main = Cls["NSBundle"]().mainBundle()
+            if main.id == 0:
                 return String()
-            let res = msg_send[ObjCObject, "NSBundle", "resourcePath"](main)
+            let res = Obj["NSBundle"](main.id).resourcePath()
             if res.addr() == 0:
                 return String()
             return ns_to_string(res) + String("/CocoaMojo")
@@ -1155,7 +1166,7 @@ def _debug_changed():
 
     let agent_steps = getenv("ROAST_AGENT_STEPS")
     if agent_steps != "":
-        let aidx = g_dbg_step_i()[]
+        var aidx = g_dbg_step_i()[]
         let averb = _nth_csv(agent_steps, aidx)
         if averb != "":
             g_dbg_step_i()[] = aidx + 1
@@ -1176,7 +1187,7 @@ def _debug_changed():
 
     let steps = getenv("ROAST_DEBUG_STEPS")
     if steps != "":
-        let idx = g_dbg_step_i()[]
+        var idx = g_dbg_step_i()[]
         let name = _nth_csv(steps, idx)
         if name != "":
             g_dbg_step_i()[] = idx + 1
@@ -1590,7 +1601,7 @@ def _apply_rename():
         # order has to be exact rather than fast.
         var a = 1
         while a < len(idx):
-            let key = idx[a]
+            var key = idx[a]
             var b = a - 1
             while b >= 0 and (
                 lsp.rename_start_line(idx[b]) > lsp.rename_start_line(key)
@@ -1661,46 +1672,30 @@ def ask_new_name(old: String) -> String:
     """The rename prompt. An alert with a text field in it, which is what a
     Mac app uses when it needs one short string and nothing else."""
     with autoreleasepool():
-        let NSAlert = ObjCClass.lookup["NSAlert"]()
-        var alert = msg_send[ObjCObject, "NSAlert", "alloc", is_class=True](
-            NSAlert.as_object()
-        )
-        alert = msg_send[ObjCObject, "NSObject", "init"](alert)
-        _ = msg_send[ObjCObject, "NSAlert", "setMessageText:"](
-            alert, nsstring(String("Rename")).ptr()
-        )
-        _ = msg_send[ObjCObject, "NSAlert", "setInformativeText:"](
-            alert,
+        # alloc answers `@` and nothing more, so the class is stated at the
+        # wrap; init then keeps it, and every line below is checked.
+        let alert = Obj["NSAlert"](Cls["NSAlert"]().alloc().id).init()
+        _ = alert.setMessageText(nsstring(String("Rename")).ptr())
+        _ = alert.setInformativeText(
             nsstring(
                 String("Every use in the project is renamed with it.")
-            ).ptr(),
+            ).ptr()
         )
-        _ = msg_send[ObjCObject, "NSAlert", "addButtonWithTitle:"](
-            alert, nsstring(String("Rename")).ptr()
+        _ = alert.addButtonWithTitle(nsstring(String("Rename")).ptr())
+        _ = alert.addButtonWithTitle(nsstring(String("Cancel")).ptr())
+
+        let field = Obj["NSTextField"](
+            Cls["NSTextField"]().alloc().id
+        ).initWithFrame(rect(0.0, 0.0, 260.0, 24.0))
+        _ = field.setStringValue(nsstring(old).ptr())
+        _ = alert.setAccessoryView(ObjCObject(field.id))
+        _ = Obj["NSWindow"](alert.window().id).makeFirstResponder(
+            ObjCObject(field.id)
         )
-        _ = msg_send[ObjCObject, "NSAlert", "addButtonWithTitle:"](
-            alert, nsstring(String("Cancel")).ptr()
-        )
-        let NSTextField = ObjCClass.lookup["NSTextField"]()
-        var field = msg_send[
-            ObjCObject, "NSTextField", "alloc", is_class=True
-        ](NSTextField.as_object())
-        field = msg_send[ObjCObject, "NSView", "initWithFrame:"](
-            field, rect(0.0, 0.0, 260.0, 24.0)
-        )
-        _ = msg_send[ObjCObject, "NSControl", "setStringValue:"](
-            field, nsstring(old).ptr()
-        )
-        _ = msg_send[ObjCObject, "NSAlert", "setAccessoryView:"](
-            alert, field.ptr()
-        )
-        let win = msg_send[ObjCObject, "NSAlert", "window"](alert)
-        _ = msg_send[Bool, "NSWindow", "makeFirstResponder:"](win, field.ptr())
-        if msg_send[Int, "NSAlert", "runModal"](alert) != 1000:
+        # 1000 was NSAlertFirstButtonReturn, which is a name the SDK has.
+        if alert.runModal() != nsenum["NSAlertFirstButtonReturn"]():
             return String()
-        return ns_to_string(
-            msg_send[ObjCObject, "NSControl", "stringValue"](field)
-        )
+        return ns_to_string(ObjCObject(field.stringValue().id))
 
 
 def ask_python_requirement() -> String:
@@ -1711,47 +1706,32 @@ def ask_python_requirement() -> String:
     form; the Python manager resolves a relative path against the project.
     """
     with autoreleasepool():
-        let NSAlert = ObjCClass.lookup["NSAlert"]()
-        var alert = msg_send[ObjCObject, "NSAlert", "alloc", is_class=True](
-            NSAlert.as_object()
+        let alert = Obj["NSAlert"](Cls["NSAlert"]().alloc().id).init()
+        _ = alert.setMessageText(
+            nsstring(String("Install Python package")).ptr()
         )
-        alert = msg_send[ObjCObject, "NSObject", "init"](alert)
-        _ = msg_send[ObjCObject, "NSAlert", "setMessageText:"](
-            alert, nsstring(String("Install Python package")).ptr()
-        )
-        _ = msg_send[ObjCObject, "NSAlert", "setInformativeText:"](
-            alert,
+        _ = alert.setInformativeText(
             nsstring(
                 String(
                     "Enter one package requirement, for example numpy==2.3, "
                     "or -r requirements-dev.txt. pip installs it into this "
                     "project's managed environment."
                 )
-            ).ptr(),
+            ).ptr()
         )
-        _ = msg_send[ObjCObject, "NSAlert", "addButtonWithTitle:"](
-            alert, nsstring(String("Install")).ptr()
+        _ = alert.addButtonWithTitle(nsstring(String("Install")).ptr())
+        _ = alert.addButtonWithTitle(nsstring(String("Cancel")).ptr())
+
+        let field = Obj["NSTextField"](
+            Cls["NSTextField"]().alloc().id
+        ).initWithFrame(rect(0.0, 0.0, 360.0, 24.0))
+        _ = alert.setAccessoryView(ObjCObject(field.id))
+        _ = Obj["NSWindow"](alert.window().id).makeFirstResponder(
+            ObjCObject(field.id)
         )
-        _ = msg_send[ObjCObject, "NSAlert", "addButtonWithTitle:"](
-            alert, nsstring(String("Cancel")).ptr()
-        )
-        let NSTextField = ObjCClass.lookup["NSTextField"]()
-        var field = msg_send[
-            ObjCObject, "NSTextField", "alloc", is_class=True
-        ](NSTextField.as_object())
-        field = msg_send[ObjCObject, "NSView", "initWithFrame:"](
-            field, rect(0.0, 0.0, 360.0, 24.0)
-        )
-        _ = msg_send[ObjCObject, "NSAlert", "setAccessoryView:"](
-            alert, field.ptr()
-        )
-        let win = msg_send[ObjCObject, "NSAlert", "window"](alert)
-        _ = msg_send[Bool, "NSWindow", "makeFirstResponder:"](win, field.ptr())
-        if msg_send[Int, "NSAlert", "runModal"](alert) != 1000:
+        if alert.runModal() != nsenum["NSAlertFirstButtonReturn"]():
             return String()
-        return ns_to_string(
-            msg_send[ObjCObject, "NSControl", "stringValue"](field)
-        )
+        return ns_to_string(ObjCObject(field.stringValue().id))
 
 
 def word_under_caret() -> String:
@@ -2154,7 +2134,6 @@ class RoastActions:
         agent's `run-script` verb uses -- one path, two ways in."""
         try:
             with autoreleasepool():
-                let NSOpenPanel = ObjCClass.lookup["NSOpenPanel"]()
                 let panel = Cls["NSOpenPanel"]().openPanel()
                 Obj["NSOpenPanel"](panel.addr()).setCanChooseFiles(True)
                 Obj["NSOpenPanel"](panel.addr()).setCanChooseDirectories(
@@ -2208,7 +2187,6 @@ class RoastActions:
         them away deserves a question."""
         try:
             with autoreleasepool():
-                let NSAlert = ObjCClass.lookup["NSAlert"]()
                 var alert = Cls["NSAlert"]().alloc()
                 alert = Obj["NSAlert"](alert.addr()).init()
                 Obj["NSAlert"](alert.addr()).setMessageText(
@@ -2242,7 +2220,6 @@ class RoastActions:
     def roastOpenFolder_(self, sender: ObjCObject):
         try:
             with autoreleasepool():
-                let NSOpenPanel = ObjCClass.lookup["NSOpenPanel"]()
                 let panel = Cls["NSOpenPanel"]().openPanel()
                 Obj["NSOpenPanel"](panel.addr()).setCanChooseFiles(False)
                 Obj["NSOpenPanel"](panel.addr()).setCanChooseDirectories(True)
@@ -2260,7 +2237,6 @@ class RoastActions:
         other open panel on the machine."""
         try:
             with autoreleasepool():
-                let NSOpenPanel = ObjCClass.lookup["NSOpenPanel"]()
                 let panel = Cls["NSOpenPanel"]().openPanel()
                 Obj["NSOpenPanel"](panel.addr()).setCanChooseFiles(True)
                 Obj["NSOpenPanel"](panel.addr()).setCanChooseDirectories(False)
@@ -2663,6 +2639,14 @@ class RoastActions:
     def timerTick_(self, timer: ObjCObject):
         g_ticks()[] += 1
 
+        # Ticks are 0.1 s apart: every 50th is a five-second look at the
+        # `current` symlink, which is what an install moves.
+        if g_ticks()[] % 50 == 0:
+            try:
+                check_toolchain_change()
+            except:
+                pass
+
         # Read whatever the server has said. This is the whole reason the client
         # reads without blocking: a language server thinking hard must not be an
         # editor that has stopped responding.
@@ -3032,7 +3016,6 @@ class RoastActions:
                 let name = String(Obj["NSString"](key.addr()).length())
                 _ = name  # length forces a real NSString; the compare is below
 
-                let NSToolbarItem = ObjCClass.lookup["NSToolbarItem"]()
                 var item = Cls["NSToolbarItem"]().alloc()
                 item = Obj["NSToolbarItem"](item.addr()).initWithItemIdentifier(
                     ident
@@ -3040,7 +3023,6 @@ class RoastActions:
 
                 # Search is a view item, not a button: it carries an NSSearchField.
                 if Obj["NSString"](key.addr()).isEqualToString(nsstring(String(TB_FIND)).ptr()):
-                    let NSSearchField = ObjCClass.lookup["NSSearchField"]()
                     var field = Cls["NSSearchField"]().alloc()
                     field = Obj["NSSearchField"](field.addr()).initWithFrame(
                         rect(0.0, 0.0, 240.0, 24.0)
@@ -3119,7 +3101,6 @@ class RoastActions:
                 # An SF Symbol, or the item renders as an empty bordered circle.
                 # The accessibility description doubles as the tooltip source, so
                 # the title serves for both rather than passing nil.
-                let NSImage = ObjCClass.lookup["NSImage"]()
                 let image = Cls["NSImage"]().imageWithSystemSymbolName_accessibilityDescription(
                     nsstring(symbol).ptr(),
                     nsstring(title).ptr(),
@@ -3304,18 +3285,11 @@ def bring_to_front():
     at it, and macOS does not activate an already-running app for us."""
     try:
         with autoreleasepool():
-            let NSApplication = ObjCClass.lookup["NSApplication"]()
-            let app = msg_send[
-                ObjCObject, "NSApplication", "sharedApplication", is_class=True
-            ](NSApplication.as_object())
-            _ = msg_send[
-                ObjCObject, "NSApplication", "activateIgnoringOtherApps:"
-            ](app, True)
+            _ = Cls["NSApplication"]().sharedApplication(
+            ).activateIgnoringOtherApps(True)
             if g_window()[] != 0:
-                let win = ObjCObject(g_window()[])
-                _ = msg_send[ObjCObject, "NSWindow", "makeKeyAndOrderFront:"](
-                    win, win.ptr()
-                )
+                let win = Obj["NSWindow"](g_window()[])
+                _ = win.makeKeyAndOrderFront(ObjCObject(win.id))
     except:
         pass
 
@@ -3379,9 +3353,7 @@ def capture_session() -> JSON:
 
     if g_window()[] != 0:
         with autoreleasepool():
-            let f = msg_send[CGRect, "NSWindow", "frame"](
-                ObjCObject(g_window()[])
-            )
+            let f = Obj["NSWindow"](g_window()[]).frame()
             var frame = JSON.array()
             frame.push(JSON(Int(f.origin.x)))
             frame.push(JSON(Int(f.origin.y)))
@@ -3421,17 +3393,13 @@ def apply_window_frame(doc: JSON):
         Float64(f.at(0)[].as_int()), Float64(f.at(1)[].as_int()), w, h
     )
     with autoreleasepool():
-        let NSScreen = ObjCClass.lookup["NSScreen"]()
-        let screens = msg_send[
-            ObjCObject, "NSScreen", "screens", is_class=True
-        ](NSScreen.as_object())
-        let n = msg_send[Int, "NSArray", "count"](screens)
+        # +screens answers `@`, so the array class is stated once here.
+        let screens = Obj["NSArray"](Cls["NSScreen"]().screens().id)
+        let n = screens.count()
         var visible = False
         var i = 0
         while i < n:
-            let sf = msg_send[CGRect, "NSScreen", "frame"](
-                msg_send[ObjCObject, "NSArray", "objectAtIndex:"](screens, i)
-            )
+            let sf = Obj["NSScreen"](screens.objectAtIndex(i).id).frame()
             # The title bar has to be reachable: a generous overlap of the
             # window's top edge with some screen is the whole test.
             let top = want.origin.y + want.size.height
@@ -3447,9 +3415,7 @@ def apply_window_frame(doc: JSON):
         if not visible:
             print("roast: saved window frame is off screen, ignoring it")
             return
-        _ = msg_send[ObjCObject, "NSWindow", "setFrame:display:"](
-            ObjCObject(g_window()[]), want, True
-        )
+        _ = Obj["NSWindow"](g_window()[]).setFrame_display(want, True)
 
 
 def restore_session() -> Int:
@@ -3628,6 +3594,45 @@ def close_box(x: Float64, w: Float64) -> CGRect:
                 TAB_CLOSE, TAB_CLOSE)
 
 
+class RoastConsolePane(NSView):
+    """The console's half of the split: an input line above its output.
+
+    This exists because AUTORESIZING CANNOT DO IT. The pane is collapsed to
+    zero height at startup -- `show_console(False)`, because an empty
+    console taking a third of the window is a worse first sight than none --
+    and a subview whose superview has been squeezed to nothing has lost the
+    margins its mask is expressed in. Growing it again put the output back
+    at full height with the input line lying on top of it.
+
+    Laying the two out from the pane's own bounds has no such memory. The
+    input keeps CONSOLE_INPUT_H at the top, the output takes the rest, and
+    the arithmetic is the same whether the pane arrived at this size by a
+    drag, a window resize or a restore from zero.
+    """
+
+    def resizeSubviewsWithOldSize_(self, old: CGSize):
+        let view = ObjCObject(self.__objc_id)
+        let b = Obj["NSView"](view.addr()).bounds()
+        let kids = Obj["NSView"](view.addr()).subviews()
+        let n = Int(Obj["NSArray"](kids.addr()).count())
+        if n < 2:
+            return
+        # Added in this order: the output scroll first, then the input.
+        let out = ObjCObject(Obj["NSArray"](kids.addr()).objectAtIndex(0).addr())
+        let inp = ObjCObject(Obj["NSArray"](kids.addr()).objectAtIndex(1).addr())
+        var input_h = CONSOLE_INPUT_H
+        if b.size.height < input_h:
+            # A pane too short for the input line gives it what there is
+            # rather than handing the output a negative height.
+            input_h = b.size.height
+        Obj["NSView"](out.addr()).setFrame(
+            rect(0.0, 0.0, b.size.width, b.size.height - input_h)
+        )
+        Obj["NSView"](inp.addr()).setFrame(
+            rect(0.0, b.size.height - input_h, b.size.width, input_h)
+        )
+
+
 class RoastTabBar(NSView):
     """The tab strip.
 
@@ -3674,7 +3679,6 @@ class RoastTabBar(NSView):
             self._attrs = 0
             self._dim = 0
         let system = current_theme() == "System"
-        let NSMutableDictionary = ObjCClass.lookup["NSMutableDictionary"]()
         var ta = Cls["NSMutableDictionary"]().dictionary()
         Obj["NSMutableDictionary"](ta.addr()).setObject_forKey(
             Cls["NSFont"]().systemFontOfSize(Float64(12.0)).ptr(),
@@ -3714,7 +3718,6 @@ class RoastTabBar(NSView):
             with autoreleasepool():
                 let view = ObjCObject(self.__objc_id)
                 let bounds = Obj["NSView"](view.addr()).bounds()
-                let NSColorT = ObjCClass.lookup["NSColor"]()
 
                 # The bar, a shade back from the editor so the active tab can
                 # be the one that matches it. Under a theme the bar takes the
@@ -3928,7 +3931,6 @@ def ask_save_close(name: String) -> Int:
     -1 cancel. Buttons in Cocoa's own order, so the dialog reads like every
     other editor's."""
     with autoreleasepool():
-        let NSAlert = ObjCClass.lookup["NSAlert"]()
         var alert = Cls["NSAlert"]().alloc()
         alert = Obj["NSAlert"](alert.addr()).init()
         Obj["NSAlert"](alert.addr()).setMessageText(nsstring(
@@ -4181,7 +4183,6 @@ def children_of(dir: String) -> ObjCObject:
     files someone wrote.
     """
     if g_tree_cache()[] == 0:
-        let NSMutableDictionary = ObjCClass.lookup["NSMutableDictionary"]()
         let d = Cls["NSMutableDictionary"]().dictionary()
         _ = external_call["objc_retain", P](d.ptr())
         g_tree_cache()[] = d.addr()
@@ -4193,14 +4194,12 @@ def children_of(dir: String) -> ObjCObject:
     if hit.addr() != 0:
         return hit
 
-    let NSFileManager = ObjCClass.lookup["NSFileManager"]()
     let fm = Cls["NSFileManager"]().defaultManager()
     var dirpath = dir
     let names = Obj["NSFileManager"](fm.addr()).contentsOfDirectoryAtPath_error(
         nsstring(dirpath).ptr(), ObjCObject(0).ptr()
     )
 
-    let NSMutableArray = ObjCClass.lookup["NSMutableArray"]()
     var out = Cls["NSMutableArray"]().array()
     if names.addr() != 0:
         let count = Obj["NSArray"](names.addr()).count()
@@ -4236,7 +4235,6 @@ def children_of(dir: String) -> ObjCObject:
 
 def is_directory(path: String) -> Bool:
     with autoreleasepool():
-        let NSFileManager = ObjCClass.lookup["NSFileManager"]()
         let fm = Cls["NSFileManager"]().defaultManager()
         var p2 = path
         # A bool out-parameter would be better; asking the URL is simpler and
@@ -4557,7 +4555,6 @@ def save_current() -> Bool:
         with autoreleasepool():
             var path = document.path_at(document.current_index())
             if path == "":
-                let NSSavePanel = ObjCClass.lookup["NSSavePanel"]()
                 let panel = Cls["NSSavePanel"]().savePanel()
                 if Obj["NSSavePanel"](panel.addr()).runModal() != 1:
                     return False
@@ -4620,7 +4617,6 @@ def add_item(
     items were disabled and did nothing at all. Anything named roast* names its
     target.
     """
-    let NSMenuItem = ObjCClass.lookup["NSMenuItem"]()
     var item = Cls["NSMenuItem"]().alloc()
     item = Obj["NSMenuItem"](item.addr()).initWithTitle_action_keyEquivalent(
         nsstring(title).ptr(), sel_named(selector).ptr(), nsstring(key).ptr()
@@ -4687,7 +4683,6 @@ def _dir_entries(path: String) -> List[String]:
     var out = List[String]()
     try:
         with autoreleasepool():
-            let NSFileManager = ObjCClass.lookup["NSFileManager"]()
             let fm = Cls["NSFileManager"]().defaultManager()
             var local = path
             let names = Obj["NSFileManager"](fm.addr()).contentsOfDirectoryAtPath_error(
@@ -4707,50 +4702,6 @@ def _dir_entries(path: String) -> List[String]:
     except:
         pass
     return out^
-
-
-def _read_marker(path: String) -> String:
-    try:
-        with open(path, "r") as f:
-            return f.read()
-    except:
-        return String()
-
-
-def _write_marker(path: String, var text: String):
-    try:
-        with open(path, "w") as f:
-            f.write(text)
-    except:
-        pass
-
-
-def _toolchain_tag(tc: String) -> String:
-    """What names this toolchain, for deciding whether it has changed.
-
-    The install puts each version in its own directory with `current` a
-    symlink to it, so the link's target IS the version. A development
-    distribution has no such link, and its path stands in -- which never
-    changes, so a dev tree is left alone and Reset covers it.
-    """
-    if tc.endswith("/current"):
-        try:
-            with autoreleasepool():
-                let fm = Cls["NSFileManager"]().defaultManager()
-                let target = Obj["NSFileManager"](
-                    fm.addr()
-                ).destinationOfSymbolicLinkAtPath_error(
-                    nsstring(tc).ptr(), ObjCObject(0).ptr()
-                )
-                if not target.is_nil():
-                    let t = ns_to_string(target)
-                    if len(t.as_bytes()) > 0:
-                        return t^
-        except:
-            pass
-    return tc
-
-
 
 
 def _merge_new_examples(bundle: String, user: String) -> Bool:
@@ -4834,11 +4785,91 @@ def _refresh_changed_examples(bundle: String, user: String, tag: String) -> Int:
     return moved
 
 
+def _flat_dir_matches(bundle: String, user: String) -> Bool:
+    """Same files, dotfiles aside. `_dir_entries` skips dotfiles, so the
+    `.seeded` marker and the `.superseded/` attic living inside the user
+    copy do not make an untouched copy look edited -- which the strict
+    whole-tree comparison would."""
+    let shipped = _dir_entries(bundle)
+    let mine = _dir_entries(user)
+    if len(mine) != len(shipped):
+        return False
+    for i in range(len(shipped)):
+        let name = shipped[i]
+        let dst = user + String("/") + name
+        if not file_exists(dst):
+            return False
+        if not _trees_equal(bundle + String("/") + name, dst):
+            return False
+    return True
+
+
+def _refresh_flat_dir(bundle: String, user: String, tag: String) -> Bool:
+    """Displace every visible entry to `.superseded/<tag>/` and copy the
+    shipped set in. The unit is the whole folder: a stale file beside a
+    new one is a mixture that never existed and does not build."""
+    let attic = user + String("/.superseded/") + tag
+    _ = build.ensure_dir(attic)
+    let mine = _dir_entries(user)
+    for i in range(len(mine)):
+        let name = mine[i]
+        _ = _move_tree(user + String("/") + name, attic + String("/") + name)
+    var copied = False
+    let shipped = _dir_entries(bundle)
+    for i in range(len(shipped)):
+        let name = shipped[i]
+        copied = _copy_tree(
+            bundle + String("/") + name, user + String("/") + name
+        ) or copied
+    return copied
+
+
+def _read_marker(path: String) -> String:
+    try:
+        with open(path, "r") as f:
+            return f.read()
+    except:
+        return String()
+
+
+def _write_marker(path: String, var text: String):
+    try:
+        with open(path, "w") as f:
+            f.write(text)
+    except:
+        pass
+
+
+def _toolchain_tag(tc: String) -> String:
+    """What names this toolchain, for deciding whether it has changed.
+
+    The install puts each version in its own directory with `current` a
+    symlink to it, so the link's target IS the version. A development
+    distribution has no such link, and its path stands in -- which never
+    changes, so a dev tree is left alone and Reset covers it.
+    """
+    if tc.endswith("/current"):
+        try:
+            with autoreleasepool():
+                let fm = Cls["NSFileManager"]().defaultManager()
+                let target = Obj["NSFileManager"](
+                    fm.addr()
+                ).destinationOfSymbolicLinkAtPath_error(
+                    nsstring(tc).ptr(), ObjCObject(0).ptr()
+                )
+                if not target.is_nil():
+                    let t = ns_to_string(target)
+                    if len(t.as_bytes()) > 0:
+                        return t^
+        except:
+            pass
+    return tc
+
+
 def _copy_tree(source: String, destination: String) -> Bool:
     """NSFileManager's copy, whole-tree, refusing to overwrite."""
     try:
         with autoreleasepool():
-            let NSFileManager = ObjCClass.lookup["NSFileManager"]()
             let fm = Cls["NSFileManager"]().defaultManager()
             var err = ObjCObject(0)
             return Obj["NSFileManager"](fm.addr()).copyItemAtPath_toPath_error(
@@ -4853,7 +4884,6 @@ def _copy_tree(source: String, destination: String) -> Bool:
 def _remove_tree(path: String) -> Bool:
     try:
         with autoreleasepool():
-            let NSFileManager = ObjCClass.lookup["NSFileManager"]()
             let fm = Cls["NSFileManager"]().defaultManager()
             var err = ObjCObject(0)
             return Obj["NSFileManager"](fm.addr()).removeItemAtPath_error(
@@ -4887,13 +4917,36 @@ def migrate_user_space(force: Bool = False) -> Bool:
     if root == "":
         return False
     var did = False
+    let tag = _toolchain_tag(tc)
     let lib_dst_parent = root + String("/Standard Library")
     let lib_dst = user_stdlib_dir()
+    let lib_src = tc + String("/lib/mojo/stdlib")
+    let lib_marker = lib_dst_parent + String("/.seeded")
     if force and file_exists(lib_dst):
         _ = _remove_tree(lib_dst)
     if not file_exists(lib_dst + String("/std")):
         _ = build.ensure_dir(lib_dst_parent)
-        did = _copy_tree(tc + String("/lib/mojo/stdlib"), lib_dst) or did
+        did = _copy_tree(lib_src, lib_dst) or did
+        _write_marker(lib_marker, tag)
+    elif _read_marker(lib_marker) != tag:
+        # The seed above runs once, and builds and the language server read
+        # THIS copy -- so a toolchain whose stdlib moved on otherwise leaves
+        # every project failing on names the new toolchain's own examples
+        # use. `package 'objc' does not contain 'nsenum'` was the proof.
+        # Once per toolchain, like the examples; an edited stdlib is put
+        # aside whole, because half an stdlib does not build.
+        if not _trees_equal(lib_src, lib_dst):
+            let attic = lib_dst_parent + String("/.superseded/") + tag
+            _ = build.ensure_dir(attic)
+            if _move_tree(lib_dst, attic + String("/stdlib")):
+                if _copy_tree(lib_src, lib_dst):
+                    did = True
+                    print(
+                        "roast: refreshed the standard library the toolchain"
+                        " changed; the previous copy is in"
+                        " Standard Library/.superseded/" + tag
+                    )
+        _write_marker(lib_marker, tag)
     let ex_dst = user_examples_dir()
     if force and file_exists(ex_dst):
         _ = _remove_tree(ex_dst)
@@ -4920,7 +4973,6 @@ def migrate_user_space(force: Bool = False) -> Bool:
         # that never existed and does not build. Done once per toolchain,
         # keyed on the version the install symlink names, so editing an
         # example does not mean finding it moved aside on every launch.
-        let tag = _toolchain_tag(tc)
         if _read_marker(ex_marker) != tag:
             var replaced = _refresh_changed_examples(ex_src, ex_dst, tag)
             if replaced > 0:
@@ -4930,16 +4982,68 @@ def migrate_user_space(force: Bool = False) -> Bool:
                       "are in Examples/.superseded/" + tag)
             _write_marker(ex_marker, tag)
     let ide_dst = user_ide_source_dir()
+    let ide_src = tc + String("/share/ide-source")
+    let ide_marker = ide_dst + String("/.seeded")
     if force and file_exists(ide_dst):
         _ = _remove_tree(ide_dst)
     if not file_exists(ide_dst + String("/roast.mojo")):
-        did = _copy_tree(tc + String("/share/ide-source"), ide_dst) or did
+        did = _copy_tree(ide_src, ide_dst) or did
+        _write_marker(ide_marker, tag)
+    elif _read_marker(ide_marker) != tag:
+        # Open IDE Source promises the source of the editor being run. The
+        # folder is flat, and the dotfile-blind comparison reads `.seeded`
+        # and `.superseded/` as furniture rather than as edits.
+        if not _flat_dir_matches(ide_src, ide_dst):
+            if _refresh_flat_dir(ide_src, ide_dst, tag):
+                did = True
+                print(
+                    "roast: refreshed the IDE source the toolchain changed;"
+                    " the previous copy is in IDE Source/.superseded/" + tag
+                )
+        _write_marker(ide_marker, tag)
     if did or force:
         print(
             "roast: user space at", root,
             "(stdlib + examples, yours to edit)",
         )
     return True
+
+
+def check_toolchain_change():
+    """Notice `current` moving under a running Roast.
+
+    An install flips one symlink, and nothing tells a running editor. The
+    language server keeps answering from the toolchain it was started with,
+    so every symbol the new stdlib added is an error until someone thinks
+    to restart the app -- a configuration error wearing a source error's
+    clothes. Watch the tag instead: the moment the flip is seen, refresh
+    user space (marker-keyed, so it is cheap when nothing moved) and
+    restart the server against the new roots.
+    """
+    let tc = toolchain_root()
+    if tc == "":
+        return
+    let tag = _toolchain_tag(tc)
+    if tag == "":
+        return
+    let slot = g_toolchain_seen()
+    if len(slot[]) == 0:
+        slot[].append(tag)
+        return
+    if slot[][0] == tag:
+        return
+    var previous = slot[][0]
+    slot[][0] = tag
+    print("roast: toolchain changed", previous, "->", tag)
+    _ = migrate_user_space()
+    # start_lsp alone would answer "already rooted here"; the root has not
+    # changed, the world under it has.
+    lsp.stop()
+    _ = start_lsp()
+    set_status(
+        String("Toolchain ") + tag
+        + String(" — library refreshed, language server restarted")
+    )
 
 
 def examples_root() -> String:
@@ -4971,7 +5075,6 @@ def example_projects() -> List[String]:
         return out^
     try:
         with autoreleasepool():
-            let NSFileManager = ObjCClass.lookup["NSFileManager"]()
             let fm = Cls["NSFileManager"]().defaultManager()
             var dirpath = base
             let names = Obj["NSFileManager"](fm.addr()).contentsOfDirectoryAtPath_error(
@@ -4999,7 +5102,6 @@ def example_projects() -> List[String]:
 def file_exists(path: String) -> Bool:
     try:
         with autoreleasepool():
-            let NSFileManager = ObjCClass.lookup["NSFileManager"]()
             let fm = Cls["NSFileManager"]().defaultManager()
             var local = path
             return Obj["NSFileManager"](fm.addr()).fileExistsAtPath(
@@ -5094,8 +5196,6 @@ def add_submenu(
     parent: ObjCObject, title: String
 ) -> ObjCObject:
     """A titled submenu hung off the main menu bar; returns the submenu."""
-    let NSMenu = ObjCClass.lookup["NSMenu"]()
-    let NSMenuItem = ObjCClass.lookup["NSMenuItem"]()
 
     var holder = Cls["NSMenuItem"]().alloc()
     holder = Obj["NSMenuItem"](holder.addr()).init()
@@ -5346,7 +5446,6 @@ def install_theme_menu():
 
 def build_menu_bar(app: ObjCObject, actions: Int):
     """The menu bar. AppKit fills in Window and Services if we point it there."""
-    let NSMenu = ObjCClass.lookup["NSMenu"]()
     var bar = Cls["NSMenu"]().alloc()
     bar = Obj["NSMenu"](bar.addr()).initWithTitle(
         nsstring(String("MainMenu")).ptr()
@@ -5372,7 +5471,7 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         actions,
     )
     Obj["NSMenuItem"](folder_item.addr()).setKeyEquivalentModifierMask(
-        Int(0x20000 | 0x100000)
+        KEY_SHIFT_CMD
     )
     _ = add_item(file, String("Save"), String("roastSave:"), String("s"), actions)
     let save_all = add_item(
@@ -5401,7 +5500,7 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         String("roastResetUserSpace:"), String(""), actions,
     )
     Obj["NSMenuItem"](save_all.addr()).setKeyEquivalentModifierMask(
-        Int(0x20000 | 0x100000)
+        KEY_SHIFT_CMD
     )
     _ = add_item(
         file, String("Close Tab"), String("roastCloseTab:"), String("w"), actions
@@ -5422,7 +5521,7 @@ def build_menu_bar(app: ObjCObject, actions: Int):
     let comp = add_item(
         edit, String("Complete"), String("roastComplete:"), String(" "), actions
     )
-    Obj["NSMenuItem"](comp.addr()).setKeyEquivalentModifierMask(Int(0x40000))
+    Obj["NSMenuItem"](comp.addr()).setKeyEquivalentModifierMask(KEY_CTRL)
     _ = add_item(edit, String("Find…"), String("roastFind:"), String("f"), actions)
     _ = add_item(edit, String("Find Next"), String("roastFindNext:"), String("g"), actions)
     let prev_item = add_item(
@@ -5434,7 +5533,7 @@ def build_menu_bar(app: ObjCObject, actions: Int):
     )
     # Shift is implied by the capital, but AppKit wants it said.
     Obj["NSMenuItem"](prev_item.addr()).setKeyEquivalentModifierMask(
-        Int(0x20000 | 0x100000)
+        KEY_SHIFT_CMD
     )
     _ = add_item(edit, String("Hide Find"), String("roastHideFind:"), String("\u001b"), actions)
 
@@ -5451,8 +5550,9 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         nav, String("Find All References"), String("roastFindReferences:"),
         String("F"), actions,
     )
-    _ = msg_send[ObjCObject, "NSMenuItem", "setKeyEquivalentModifierMask:"](
-        refs, Int(0x20000 | 0x100000)
+    _ = Obj["NSMenuItem"](refs.addr()).setKeyEquivalentModifierMask(
+        nsenum["NSEventModifierFlagShift"]()
+        | nsenum["NSEventModifierFlagCommand"]()
     )
     _ = add_item(
         nav, String("Next Reference"), String("roastNextReference:"),
@@ -5462,11 +5562,8 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         nav, String("Signature Help"), String("roastSignature:"),
         String("k"), actions,
     )
-    _ = msg_send[ObjCObject, "NSMenu", "addItem:"](
-        nav,
-        msg_send[ObjCObject, "NSMenuItem", "separatorItem", is_class=True](
-            ObjCClass.lookup["NSMenuItem"]().as_object()
-        ).ptr(),
+    _ = Obj["NSMenu"](nav.addr()).addItem(
+        ObjCObject(Cls["NSMenuItem"]().separatorItem().id)
     )
     # Control-Command-E, which is Xcode's rename, NOT Command-R. Build > Run
     # asks for Command-R too, and AppKit resolves a duplicate key equivalent
@@ -5476,7 +5573,7 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         nav, String("Rename…"), String("roastRename:"), String("e"), actions,
     )
     Obj["NSMenuItem"](rename_item.addr()).setKeyEquivalentModifierMask(
-        Int(0x40000 | 0x100000)
+        KEY_CTRL_CMD
     )
 
     # Debug. Xcode's key equivalents, because the muscle memory of anyone
@@ -5503,10 +5600,10 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         String("y"), actions,
     )
     Obj["NSMenuItem"](restart_item.addr()).setKeyEquivalentModifierMask(
-        Int(0x40000 | 0x100000)
+        KEY_CTRL_CMD
     )
     Obj["NSMenuItem"](pause_item.addr()).setKeyEquivalentModifierMask(
-        Int(0x40000 | 0x100000)
+        KEY_CTRL_CMD
     )
     let bor = add_item(
         debug_menu, String("Break on Raise"), String("roastBreakOnRaise:"),
@@ -5518,11 +5615,8 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         debug_menu, String("Evaluate Selection"), String("roastEvaluate:"),
         String("E"), actions,
     )
-    _ = msg_send[ObjCObject, "NSMenu", "addItem:"](
-        debug_menu,
-        msg_send[ObjCObject, "NSMenuItem", "separatorItem", is_class=True](
-            ObjCClass.lookup["NSMenuItem"]().as_object()
-        ).ptr(),
+    _ = Obj["NSMenu"](debug_menu.addr()).addItem(
+        ObjCObject(Cls["NSMenuItem"]().separatorItem().id)
     )
     _ = add_item(
         debug_menu, String("Continue"), String("roastContinue:"),
@@ -5543,11 +5637,8 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         debug_menu, String("Step Out"), String("roastStepOut:"),
         String("\uf70b"), actions,
     )
-    _ = msg_send[ObjCObject, "NSMenu", "addItem:"](
-        debug_menu,
-        msg_send[ObjCObject, "NSMenuItem", "separatorItem", is_class=True](
-            ObjCClass.lookup["NSMenuItem"]().as_object()
-        ).ptr(),
+    _ = Obj["NSMenu"](debug_menu.addr()).addItem(
+        ObjCObject(Cls["NSMenuItem"]().separatorItem().id)
     )
     _ = add_item(
         debug_menu, String("Toggle Breakpoint"),
@@ -5625,14 +5716,14 @@ def build_menu_bar(app: ObjCObject, actions: Int):
         String("]"), actions,
     )
     Obj["NSMenuItem"](nxt.addr()).setKeyEquivalentModifierMask(
-        Int(0x20000 | 0x100000)
+        KEY_SHIFT_CMD
     )
     let prv = add_item(
         window_menu, String("Previous Tab"), String("roastPrevTab:"),
         String("["), actions,
     )
     Obj["NSMenuItem"](prv.addr()).setKeyEquivalentModifierMask(
-        Int(0x20000 | 0x100000)
+        KEY_SHIFT_CMD
     )
     Obj["NSApplication"](app.addr()).setWindowsMenu(window_menu.ptr())
 
@@ -6283,6 +6374,35 @@ def agent_command(text: String) -> String:
         except:
             return String("usage: sidebar <points>")
 
+    if cmd == "console-geometry":
+        # What the console pane and its two children actually measure.
+        # A splitter bug is invisible from outside -- the divider moves, and
+        # whether anything followed it is a question about frames.
+        if g_vsplit()[] == 0:
+            return String("error: no split")
+        with autoreleasepool():
+            let vs = ObjCObject(g_vsplit()[])
+            let subs = Obj["NSView"](vs.addr()).subviews()
+            let pane = ObjCObject(
+                Obj["NSArray"](subs.addr()).objectAtIndex(1).addr()
+            )
+            let pf = Obj["NSView"](pane.addr()).frame()
+            var out = String("pane h=") + String(Int(pf.size.height))
+            let kids = Obj["NSView"](pane.addr()).subviews()
+            let n = Int(Obj["NSArray"](kids.addr()).count())
+            for i in range(n):
+                let k = ObjCObject(
+                    Obj["NSArray"](kids.addr()).objectAtIndex(i).addr()
+                )
+                let f = Obj["NSView"](k.addr()).frame()
+                out += (
+                    String("  [") + String(i) + String("] y=")
+                    + String(Int(f.origin.y)) + String(" h=")
+                    + String(Int(f.size.height))
+                )
+            return out
+        return String("")
+
     if cmd.startswith("console-size "):
         let f0 = String(cmd[byte=13 : cmd.byte_length()])
         try:
@@ -6695,7 +6815,6 @@ def main() raises:
         g_autoclose()[] = Int(env)
 
     with autoreleasepool():
-        let NSApplication = ObjCClass.lookup["NSApplication"]()
         let app = Cls["NSApplication"]().sharedApplication()
         # Regular -- a Dock icon and a menu bar, like any Mac app -- unless
         # this is an unattended run. A harness launch is still a real GUI
@@ -6721,43 +6840,42 @@ def main() raises:
 
         build_menu_bar(app, actions.addr())
 
-        # Window. Titled|Closable|Miniaturizable|Resizable = 15.
-        let NSWindow = ObjCClass.lookup["NSWindow"]()
-        var win = Cls["NSWindow"]().alloc()
         # Start at a readable fraction of the main screen instead of a frame
         # typed into the source, which is wrong on every display but one.
-        let NSScreen = ObjCClass.lookup["NSScreen"]()
         let screen = Cls["NSScreen"]().mainScreen()
         var vis = rect(0.0, 0.0, 1440.0, 900.0)
         if screen.addr() != 0:
             vis = Obj["NSScreen"](screen.addr()).visibleFrame()
         let init_w = min(1400.0, vis.size.width * 0.78)
         let init_h = min(900.0, vis.size.height * 0.84)
-        win = Obj["NSWindow"](win.addr()).initWithContentRect_styleMask_backing_defer(
-            rect(0.0, 0.0, init_w, init_h),
-            Int(15),
-            Int(2),
-            Bool(False),
+        # The labels name the initialiser, and the flags carry the names the
+        # SDK gives them -- this was `Int(15)` with the four flags spelled out
+        # in a comment above it, which is a comment that cannot be checked.
+        let wnd = Obj["NSWindow"](
+            contentRect=rect(0.0, 0.0, init_w, init_h),
+            styleMask=(
+                nsenum["NSWindowStyleMaskTitled"]()
+                | nsenum["NSWindowStyleMaskClosable"]()
+                | nsenum["NSWindowStyleMaskMiniaturizable"]()
+                | nsenum["NSWindowStyleMaskResizable"]()
+            ),
+            backing=nsenum["NSBackingStoreBuffered"](),
+            defer=False,
         )
+        var win = ObjCObject(wnd.id)
         # Below which the layout stops meaning anything.
-        Obj["NSWindow"](win.addr()).setMinSize(CGSize(640.0, 400.0))
-        Obj["NSWindow"](win.addr()).setTitle(nsstring(String("Roast")).ptr())
+        wnd.setMinSize(CGSize(640.0, 400.0))
+        wnd.setTitle(nsstring(String("Roast")).ptr())
         # Native tabbing: windows sharing an identifier tab together, and the
         # Window menu gets the tab commands automatically.
-        Obj["NSWindow"](win.addr()).setTabbingIdentifier(
-            nsstring(String("roast.editor")).ptr()
-        )
-        Obj["NSWindow"](win.addr()).setTabbingMode(Int(0))
+        wnd.setTabbingIdentifier(nsstring(String("roast.editor")).ptr())
+        wnd.setTabbingMode(nsenum["NSWindowTabbingModeAutomatic"]())
         # Remember where the user put it. AppKit restores the saved frame
         # here if there is one, so centring only applies to a first run.
-        let restored = Obj["NSWindow"](win.addr()).setFrameUsingName(
-            nsstring(String("roast.main")).ptr()
-        )
+        let restored = wnd.setFrameUsingName(nsstring(String("roast.main")).ptr())
         if not restored:
-            Obj["NSWindow"](win.addr()).center()
-        _ = Obj["NSWindow"](win.addr()).setFrameAutosaveName(
-            nsstring(String("roast.main")).ptr()
-        )
+            wnd.center()
+        _ = wnd.setFrameAutosaveName(nsstring(String("roast.main")).ptr())
         g_window()[] = win.addr()
 
         let content = Obj["NSWindow"](win.addr()).contentView()
@@ -6768,7 +6886,6 @@ def main() raises:
         # existed laid the whole window out against a height the content view
         # never had: the tab strip sat 32 points below the top of the content
         # and the gap between it and the toolbar was the error, made visible.
-        let NSToolbar = ObjCClass.lookup["NSToolbar"]()
         var toolbar = Cls["NSToolbar"]().alloc()
         toolbar = Obj["NSToolbar"](toolbar.addr()).initWithIdentifier(
             nsstring(String("roast.toolbar")).ptr()
@@ -6787,7 +6904,6 @@ def main() raises:
 
         # Status bar: a label pinned to the bottom, and a hairline above it.
         comptime STATUS_H = 22.0
-        let NSTextField = ObjCClass.lookup["NSTextField"]()
         let status = Cls["NSTextField"]().labelWithString(
             nsstring(String("Ready")).ptr()
         )
@@ -6805,7 +6921,6 @@ def main() raises:
 
         # The hairline the comment above always promised. Without it the
         # status text reads as a stray caption floating under the editor.
-        let NSBox = ObjCClass.lookup["NSBox"]()
         var hairline = Cls["NSBox"]().alloc()
         hairline = Obj["NSBox"](hairline.addr()).initWithFrame(
             rect(0.0, STATUS_H, w, 1.0)
@@ -6835,7 +6950,6 @@ def main() raises:
         # The compiler-is-running spinner, sitting just left of the status
         # text. Small, indeterminate, and hidden whenever it is stopped --
         # so idle costs nothing and nobody asks what a frozen spinner means.
-        let NSProgressIndicator = ObjCClass.lookup["NSProgressIndicator"]()
         var spin = Cls["NSProgressIndicator"]().alloc()
         spin = Obj["NSProgressIndicator"](spin.addr()).initWithFrame(
             rect(w - 26.0, 3.0, 16.0, 16.0)
@@ -6851,7 +6965,6 @@ def main() raises:
         g_spinner()[] = spin.addr()
 
         # Split view: sidebar on the left, editor area on the right.
-        let NSSplitView = ObjCClass.lookup["NSSplitView"]()
         var split = Cls["NSSplitView"]().alloc()
         split = Obj["NSSplitView"](split.addr()).initWithFrame(
             rect(0.0, STATUS_H, w, h - STATUS_H - TAB_H)
@@ -6864,13 +6977,11 @@ def main() raises:
 
         # Sidebar: a scrolling outline view. Milestone 1 gives it a data source
         # over a real project tree; for now it is the shape, not the content.
-        let NSScrollView = ObjCClass.lookup["NSScrollView"]()
         var side_scroll = Cls["NSScrollView"]().alloc()
         side_scroll = Obj["NSScrollView"](side_scroll.addr()).initWithFrame(
             rect(0.0, 0.0, 240.0, h - STATUS_H - TAB_H)
         )
         Obj["NSScrollView"](side_scroll.addr()).setHasVerticalScroller(True)
-        let NSOutlineView = ObjCClass.lookup["NSOutlineView"]()
         var outline = Cls["NSOutlineView"]().alloc()
         outline = Obj["NSOutlineView"](outline.addr()).initWithFrame(
             rect(0.0, 0.0, 240.0, h - STATUS_H - TAB_H)
@@ -6879,7 +6990,6 @@ def main() raises:
         Obj["NSTableView"](outline.addr()).setStyle(Int(1))
         # A column, or the view has nowhere to draw. One column, no header:
         # this is a file list, not a table.
-        let NSTableColumn = ObjCClass.lookup["NSTableColumn"]()
         var column = Cls["NSTableColumn"]().alloc()
         column = Obj["NSTableColumn"](column.addr()).initWithIdentifier(
             nsstring(String("name")).ptr()
@@ -6891,7 +7001,6 @@ def main() raises:
         # that lacks one. The view is cell-based because the delegate does not
         # implement outlineView:viewForTableColumn:item:, which is what AppKit
         # looks for to decide.
-        let NSTextFieldCell = ObjCClass.lookup["NSTextFieldCell"]()
         var cell = Cls["NSTextFieldCell"]().alloc()
         cell = Obj["NSTextFieldCell"](cell.addr()).initTextCell(
             nsstring(String("")).ptr()
@@ -6977,8 +7086,8 @@ def main() raises:
         # with an input line above it. The stack container exists so the
         # field and the output can share the split's pane: field on top,
         # scroll below, one pane to the divider.
-        var console_stack = Cls["NSView"]().alloc()
-        console_stack = Obj["NSView"](console_stack.addr()).initWithFrame(
+        var console_stack = ObjCObject(RoastConsolePane().__objc_id)
+        Obj["NSView"](console_stack.addr()).setFrame(
             rect(0.0, 0.0, w - 240.0, 160.0)
         )
         var out_scroll = Cls["NSScrollView"]().alloc()
@@ -6986,7 +7095,6 @@ def main() raises:
             rect(0.0, 0.0, w - 240.0, 160.0 - CONSOLE_INPUT_H)
         )
         Obj["NSScrollView"](out_scroll.addr()).setHasVerticalScroller(True)
-        let NSTextView = ObjCClass.lookup["NSTextView"]
         var console = Cls["NSTextView"]().alloc()
         console = Obj["NSTextView"](console.addr()).initWithFrame(
             rect(0.0, 0.0, w - 240.0, 160.0 - CONSOLE_INPUT_H)
@@ -7053,7 +7161,6 @@ def main() raises:
         # now -- fields, built lazily on first draw. Nothing to set up here.
 
         # A tick, only so the autoclose path exists for CI.
-        let NSTimer = ObjCClass.lookup["NSTimer"]()
         _ = Cls["NSTimer"]().scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             Float64(0.1),
             actions.ptr(),
@@ -7221,11 +7328,11 @@ def main() raises:
             # selector_arg_classes for application:openFile:".)
             print(
                 "roast: openFile responds:",
-                msg_send[Bool, "NSObject", "respondsToSelector:"](
-                    delegate, sel["application:openFile:"]().ptr()
+                Obj["NSObject"](delegate.addr()).respondsToSelector(
+                    sel["application:openFile:"]().ptr()
                 ),
-                msg_send[Bool, "NSObject", "respondsToSelector:"](
-                    delegate, sel["application:openFiles:"]().ptr()
+                Obj["NSObject"](delegate.addr()).respondsToSelector(
+                    sel["application:openFiles:"]().ptr()
                 ),
             )
             print("roast: openFile:", open_path(dropped))
@@ -7338,7 +7445,6 @@ def main() raises:
     register_agent_events()
     print("roast: entering [NSApp run]")
     with autoreleasepool():
-        let NSApplication2 = ObjCClass.lookup["NSApplication"]()
         let app2 = Cls["NSApplication"]().sharedApplication()
         Obj["NSApplication"](app2.addr()).run()
     print("roast: exited run loop")
