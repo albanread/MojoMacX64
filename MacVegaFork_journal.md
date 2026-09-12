@@ -3211,3 +3211,36 @@ the review predicted. std package rebuilt (see W2's gotcha).
 Gates: math-smoke on the GPU (tan+atan+atan2 vs CPU, 1e-5) OK; cocoa
 38/0/0 (the one "failed" line is the transient parity check — std.objc
 files are ahead of base again, resolves at closeout); ratchet still 204.
+
+## 2026-09-12 — W4: the AIR optimisation pipeline grows up (15694245, a4e72bc9, 798dcdae)
+
+- 15694245: host target attributes now strip in finalizeModuleForTarget,
+  BEFORE the opt pipeline. The '+metal3_2 is not a recognized feature'
+  warning this fork has printed on every GPU build since the first AIR
+  emission is gone (verified: 0 occurrences on a matmul build). f6bf60d4
+  (D21 arch carry) skipped as planned -- one fixed target, no arch to lose.
+- a4e72bc9 (D7): no SLP vectorization / VectorCombine for AIR by default,
+  via new TargetBackend virtuals in the shared pipeline. The knob
+  apparatus is env-only and dual-prefixed (VEGA_AIR_* / APPLEGPU_AIR_*):
+  upstream's knob FILE is invisible to the kernel cache, which is a stale-
+  measurement footgun deliberately not ported. AIR_SHARED_ALIGN and
+  AIR_OPT_LEVEL knobs included; UNROLL_PARTIAL not (superseded by D24).
+- 798dcdae (D24): LLVM's partial loop unroller at the standard O3
+  position, gated (single-block, body<=128 IR insns, partial threshold
+  1024, max count 32), and every !llvm.loop attachment stripped before
+  emission -- the leak upstream measured 8x on a matmul.
+
+Measured on this card, the W4 gates:
+
+- FMA chain bench: chains=1 **1299 -> 5751 GFLOP/s median (4.4x)** -- the
+  per-iteration overhead of a rolled loop is the same tax here as on the
+  M4. chains=64 13004 vs 12952: unchanged at the peak, exactly as
+  designed (already saturated).
+- STREAM: copy 467->480, triad 537->524 GB/s (inside the spreads), EXACT.
+- register matmul 2048^3: 3575 vs 3575 -- unchanged; the body gate leaves
+  the source-unrolled kernels alone, as upstream's matrix predicted.
+- naive matmul, kernel suite (8/8), capture-abi probes: all PASS.
+
+Goldens note: the V1 goldens are superseded by D24's deliberate codegen
+change; regenerating them is folded into the W7 closeout (one refresh,
+post-W5).

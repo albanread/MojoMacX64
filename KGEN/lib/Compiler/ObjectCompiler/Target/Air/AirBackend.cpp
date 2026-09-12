@@ -95,6 +95,30 @@ static std::string artifactStem(llvm::StringRef name) {
   return stem;
 }
 
+/// Env-only AIR experiment knobs, dual-prefixed like the runtime's
+/// (VEGA_AIR_* first, APPLEGPU_AIR_* accepted so probes written against the
+/// sister fork run here). Upstream additionally reads a knob FILE invisible
+/// to the kernel cache; deliberately not ported -- a knob this fork cannot
+/// see in `ps` output is a knob a stale cache can silently lie about.
+static std::optional<std::string> airKnob(llvm::StringRef key) {
+  std::string vega = ("VEGA_" + key).str();
+  if (const char *v = ::getenv(vega.c_str()))
+    return std::string(v);
+  std::string apple = ("APPLEGPU_" + key).str();
+  if (const char *v = ::getenv(apple.c_str()))
+    return std::string(v);
+  return std::nullopt;
+}
+static bool airKnobEnabled(llvm::StringRef key, bool dflt) {
+  auto v = airKnob(key);
+  if (!v)
+    return dflt;
+  llvm::StringRef s(*v);
+  return !(s == "0" || s.equals_insensitive("off") ||
+           s.equals_insensitive("false") || s.equals_insensitive("no"));
+}
+
+
 //===----------------------------------------------------------------------===//
 // Builtin shims: the stdlib emits calls to functions named
 // `llvm.air.<builtin>` or `llvm.air.<builtin>.<dim>`; AIR wants them as
@@ -1233,6 +1257,24 @@ llvm::Error legalizeModule(llvm::Module &m) {
   };
   for (llvm::Function &fn : m)
     scrub(fn);
+  // Loop metadata does not go to the driver. Before the unroller existed this
+  // module carried none; LLVM's unroller stamps `llvm.loop.unroll.disable`
+  // on what it chose not to unroll, Apple's compiler honours that too, and
+  // the measured difference upstream was Apple unrolling the remainder as it
+  // sees fit (FMA-chain bench at 64 chains: 3,192 with the metadata, 3,373
+  // without -- an 8x matmul loss was traced to the same leak). Dropping every
+  // `!llvm.loop` attachment here is what makes the unroller's decisions
+  // end at OUR module boundary.
+  // AIR_KEEP_LOOP_MD=1 keeps it for a comparison.
+  if (!airKnobEnabled("AIR_KEEP_LOOP_MD", false)) {
+    if (airKnob("AIR_KEEP_LOOP_MD"))
+      fprintf(stderr, "[air-knobs] AIR_KEEP_LOOP_MD=0\n");
+    for (llvm::Function &fn : m)
+      for (llvm::BasicBlock &bb : fn)
+        for (llvm::Instruction &inst : bb)
+          if (inst.hasMetadata(llvm::LLVMContext::MD_loop))
+            inst.setMetadata(llvm::LLVMContext::MD_loop, nullptr);
+  }
   return llvm::Error::success();
 }
 
@@ -1309,6 +1351,174 @@ protected:
   }
 
 public:
+  /// D7, resolved upstream 2026-09-06 (oracles findings/d7-unrolled-matmul.md)
+  /// for Apple's GPU; the same physics holds for this card. A GCN lane is
+  /// scalar: the wave is the SIMD unit, MSL vectors stop at four wide, and a
+  /// `<16 x float>` fmul has no unit to land on. SLP vectorization of a fully
+  /// unrolled register matmul folds scalar FMAs into wide ops that Apple's
+  /// AIR->GCN compiler then has to scalarize back, at a loss (measured 9%
+  /// on an M4; measured on this card in the W4 gate below). Off by default;
+  /// the knob puts it back for a comparison.
+  bool wantsVectorization() const override {
+    return airKnobEnabled("AIR_VECTORIZE", false);
+  }
+
+  /// VectorCombine separately from SLP: AIR_VECTOR_COMBINE (default follows
+  /// AIR_VECTORIZE). The two pull in opposite directions on this target --
+  /// SLP packing of scalars costs the fully unrolled matmul under Apple's
+  /// compiler, while VectorCombine's folding of insert/extract chains around
+  /// SIMD-typed accumulators is what lets the loop unroller see a small
+  /// body -- so they are measured apart.
+  bool wantsVectorCombine() const override {
+    if (auto v = airKnob("AIR_VECTOR_COMBINE")) {
+      fprintf(stderr, "[air-knobs] AIR_VECTOR_COMBINE=%s\n", v->c_str());
+      return airKnobEnabled("AIR_VECTOR_COMBINE", false);
+    }
+    return wantsVectorization();
+  }
+
+  /// LLVM's partial/runtime loop unroller, at its standard O3 position, on by
+  /// default: the shared pipeline has no unroller of its own, and a rolled
+  /// GPU loop pays its counter, compare and branch per useful instruction.
+  /// Measured upstream (oracles findings/d7-unrolled-matmul.md): the FMA-
+  /// chain bench 411 -> 1,922 GFLOP/s at one chain and the M4's full
+  /// 3.6 TFLOP/s from eight, checksums identical; the register matmuls and
+  /// STREAM unchanged. AIR_UNROLL=0 turns it off for a comparison.
+  bool wantsPartialUnrolling() const override {
+    if (auto v = airKnob("AIR_UNROLL"))
+      fprintf(stderr, "[air-knobs] AIR_UNROLL=%s\n", v->c_str());
+    const bool on = airKnobEnabled("AIR_UNROLL", true);
+    if (on)
+      applyUnrollThresholdsOnce();
+    return on;
+  }
+
+  /// LLVM's unroll thresholds are tuned for CPUs and count IR instructions:
+  /// a SIMD[16] accumulator updated lane by lane is 64 instructions to the
+  /// unroller and 16 FMAs to the GPU, so the default partial threshold of
+  /// 150 lets it unroll twice and no more. With the body-size gate below
+  /// keeping large and branching loops out, the threshold can be generous:
+  /// AIR_UNROLL_PARTIAL_THRESHOLD (default 1024) and a count cap of 32. Set
+  /// once per process through LLVM's option registry; nothing else in this
+  /// process runs the unroller (the host pipeline has none).
+  static void applyUnrollThresholdsOnce() {
+    static bool done = false;
+    if (done)
+      return;
+    done = true;
+    unsigned partial = 1024;
+    if (auto v = airKnob("AIR_UNROLL_PARTIAL_THRESHOLD")) {
+      fprintf(stderr, "[air-knobs] AIR_UNROLL_PARTIAL_THRESHOLD=%s\n",
+              v->c_str());
+      partial = (unsigned)atoi(v->c_str());
+    }
+    auto &opts = llvm::cl::getRegisteredOptions();
+    auto set = [&](llvm::StringRef name, unsigned value) {
+      auto it = opts.find(name);
+      if (it == opts.end()) {
+        fprintf(stderr, "[air-knobs] LLVM option '%s' not registered; unroll "
+                        "thresholds left at LLVM's defaults\n",
+                name.str().c_str());
+        return;
+      }
+      // An occurrence, not just a value: LLVM's unrolling preferences take a
+      // command-line override only when the option has one.
+      it->second->addOccurrence(1, name, std::to_string(value));
+    };
+    set("unroll-partial-threshold", partial);
+    set("unroll-max-count", 32);
+  }
+
+  /// The body-size gate for that unroller: AIR_UNROLL_LIMIT instructions
+  /// (default 128; 0 = no limit). Chosen against the benches: the FMA-chain
+  /// loop body is 4-70, the rolled matmuls' inner loops under 40, and the
+  /// source-unrolled K-steps that must be left alone 150-700.
+  /// AIR_UNROLL_GATE=wide admits multi-block loops that touch only
+  /// threadgroup memory and make no calls; the default is single-block loops
+  /// only (measured upstream: the wide gate with the 1024 partial threshold
+  /// takes a rolled matmul from 957 to 794 GFLOP/s, the narrow one leaves it
+  /// alone).
+  bool unrollSingleBlockOnly() const override {
+    if (auto v = airKnob("AIR_UNROLL_GATE")) {
+      fprintf(stderr, "[air-knobs] AIR_UNROLL_GATE=%s\n", v->c_str());
+      return *v != "wide";
+    }
+    return true;
+  }
+
+  unsigned unrollBodyLimit() const override {
+    if (auto v = airKnob("AIR_UNROLL_LIMIT")) {
+      fprintf(stderr, "[air-knobs] AIR_UNROLL_LIMIT=%s\n", v->c_str());
+      return (unsigned)atoi(v->c_str());
+    }
+    return 128;
+  }
+
+  /// D7 experiment knob. AIR_OPT_LEVEL=0|1|2 replaces the shared O3 pipeline
+  /// for the DEVICE module with PassBuilder's default pipeline at that level;
+  /// unset or 3 leaves the shared pipeline in charge.
+  bool buildLLVMPipeline(llvm::ModulePassManager &mpm, llvm::PassBuilder &pb,
+                         const CompilationOptions &) const override {
+    auto lvl = airKnob("AIR_OPT_LEVEL");
+    if (!lvl)
+      return false;
+    fprintf(stderr, "[air-knobs] AIR_OPT_LEVEL=%s\n", lvl->c_str());
+    if (*lvl == "0") {
+      mpm = pb.buildO0DefaultPipeline(llvm::OptimizationLevel::O0);
+      return true;
+    }
+    if (*lvl == "1") {
+      mpm = pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1);
+      return true;
+    }
+    if (*lvl == "2") {
+      mpm = pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+      return true;
+    }
+    return false;
+  }
+
+  /// Runs after the TargetMachine exists and BEFORE optimizeLLVMModule. This
+  /// is where the host target attributes have to come off every function.
+  ///
+  /// KGEN's LLVM lowering stamps `target-cpu`, `target-features` and
+  /// `tune-cpu` on each lowered function from the kgen.target attr
+  /// (attachTargetPassthroughAttrs). For an AIR target the feature string is
+  /// "+metal3_2,+air2_7_0"-shaped, and the TargetMachine is x86_64 -- AIR has
+  /// no LLVM subtarget, so we borrow the host's for the opt pipeline. The
+  /// first optimizer pass that asks `TM.getSubtargetImpl(F)` builds a
+  /// subtarget FROM THAT ATTRIBUTE, and LLVM's feature parser answers, on
+  /// every GPU compile, "'+metal3_2' is not a recognized feature for this
+  /// target (ignoring feature)".
+  ///
+  /// Harmless to the output -- the scrub in legalizeModule strips the same
+  /// attributes before emission, and the AIR reader never sees them -- but
+  /// the scrub runs after the whole pipeline, which is after the warning. So
+  /// it was noise on every build (this fork's builds have carried it since
+  /// the first AIR emission), and a warning nobody reads is the kind that
+  /// hides the one that matters. This does the per-function half, at the one
+  /// point that is early enough. Declarations too: getSubtargetImpl is asked
+  /// about callees as well as bodies.
+  void finalizeModuleForTarget(llvm::Module &module, llvm::TargetMachine &,
+                               llvm::StringRef) const override {
+    // D7 experiment knob: AIR_SHARED_ALIGN=N raises every threadgroup
+    // global's alignment to N before the opt pipeline, so alignment inference
+    // can stamp vector loads from them with more than the element's 4.
+    if (auto sa = airKnob("AIR_SHARED_ALIGN")) {
+      long n = atol(sa->c_str());
+      if (n >= 8 && (n & (n - 1)) == 0)
+        for (llvm::GlobalVariable &g : module.globals())
+          if (isSharedMemoryGlobal(g) &&
+              g.getAlign().valueOrOne().value() < (uint64_t)n)
+            g.setAlignment(llvm::Align((uint64_t)n));
+    }
+    for (llvm::Function &fn : module) {
+      fn.removeFnAttr("target-cpu");
+      fn.removeFnAttr("target-features");
+      fn.removeFnAttr("tune-cpu");
+    }
+  }
+
   void emitBitcode(llvm::Module &module,
                    llvm::raw_pwrite_stream &os) const override {
     // Deliberately NOT legalized. emitBitcode serves the --emit bitcode views
