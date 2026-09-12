@@ -11,6 +11,15 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# Every compile in this run gets a FRESH Mojo compile cache. The cache under
+# ~/.cache/modular/.mojo_cache is keyed by source and version string, not by
+# the compiler binary or the environment, so after a compiler rebuild it can
+# hand back kernels the previous compiler produced -- and a suite that runs
+# cached kernels verifies nothing about the compiler it is meant to check
+# (defects.md D22).
+export MODULAR_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mojo-cache.XXXXXX")"
+trap 'rm -rf "$MODULAR_CACHE_DIR"' EXIT
+
 MOJO=${MOJO:-vega-sdk/bin/mojo}
 export MODULAR_MOJO_MAX_COCOAKB_PATH=${MODULAR_MOJO_MAX_COCOAKB_PATH:-\
 "/Volumes/S/CocoaBaseMCP/cocoa.sqlite"}

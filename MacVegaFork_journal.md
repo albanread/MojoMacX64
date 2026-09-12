@@ -3277,3 +3277,39 @@ A/B at 4.6 — the tight bench loop fills batches anyway, the soak is the
 correctness evidence), lifetime stress 100/100 under the validation
 layer and 50/50 re-run after the pool scopes, kernel suite + probes
 8/8, matmul PASS.
+
+## 2026-09-12 — W7 closeout: parity-base f5dff5c6
+
+The second adoption is complete. Two final-state files were taken at the
+base (the geometry export list, and property_write_test -- whose bare
+String writes are aecf8881's own live test) and parity went green.
+
+Final battery, this tree, this machine:
+
+- check-parity.sh OK against f5dff5c6
+- cocoa 39/0/0; check-examples 13/0 with the ratchet held at 204
+- parser lit 356/0 (8 *_vega unresolved by design)
+- GPU suite + probes 8/8; lifetime stress clean; launch 4.1 us default
+
+Oracle re-measure (5 runs, medians; base = the oracle's 2026-08-24
+records, prev = post-adoption-I on 2026-09-01):
+
+| bench | shape | oracle | prev | NOW | vs oracle |
+|---|---|---:|---:|---:|---:|
+| matmul_sram | 512³ | 759.5 | 1065.0 | 1440.1 | +89.6% |
+| matmul_sram | 2048³ | 1728.6 | 1770.9 | 1793.5 | +3.8% |
+| matmul_reg | 512³ | 740.2 | 1010.5 | 1236.2 | +67.0% |
+| matmul_reg | 2048³ | 3367.8 | 3574.8 | 4031.7 | +19.7% |
+| matmul_reg | ragged 1025 | 2025.4 | 2268.1 | 3028.3 | +49.5% |
+| fma chain=1 | | 1199.8 | 1299.6 | 7294.4 | +508% |
+| fma chain=64 | | 12413.6 | 12951.5 | 13137.2 | +5.8% |
+
+Every shape EXACT on every run (70/70). The story of the range: D24's
+gated unroller turns rolled loops into throughput on a card that was
+paying per-iteration branch overhead, most visibly in the small shapes
+the oracle itself flagged as launch-dominated, and the attribute strip
+before the pipeline cleaned what the optimiser was reasoning with.
+
+Deferred with the plan (ADOPTION_SPRINTS-II.md W6): gamepane + the 15
+examples that need it (shared-storage decision), be6e6b19's
+encoder-per-batch ring, air-lower, the corpus data.

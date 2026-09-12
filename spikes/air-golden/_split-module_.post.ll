@@ -166,57 +166,68 @@ define void @test_prefix_sum_block_prefix_su6A6A_cc33cdcf094d1773(ptr addrspace(
   %147 = select i1 %63, i64 %146, i64 0
   %148 = add i64 %147, %138
   %149 = bitcast i64 %148 to <2 x i32>
-  %150 = extractelement <2 x i32> %149ment <2 x i32> %148, i64 1
-  %151 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %149, i16 8)
-  %152 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %150, i16 8)
-  %153 = insertelement <2 x i32> undef, i32 %151, i64 0
-  %154 = insertelement <2 x i32> %153, i32 %152, i64 1
-  %155 = bitcast <2 x i32> %154 to i64
-  %156 = select i1 %85, i64 %155, i64 0
-  %157 = add i64 %156, %147
-  %158 = bitcast i64 %157 to <2 x i32>
-  %159 = extractelement <2 x i32> %158, i64 0
-  %160 = extractelement <2 x i32> %158, i64 1
-  %161 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %159, i16 16)
-  %162 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %160, i16 16)
-  %163 = insertelement <2 x i32> undef, i32 %161, i64 0
-  %164 = insertelement <2 x i32> %163, i32 %162, i64 1
-  %165 = bitcast <2 x i32> %164 to i64
-  %166 = select i1 %96, i64 %165, i64 0
-  %167 = add i64 %166, %157
-  %168 = bitcast i64 %167 to <2 x i32>
-  %169 = extractelement <2 x i32> %168, i64 0
-  %170 = extractelement <2 x i32> %168, i64 1
-  %171 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %169, i16 32)
-  %172 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %170, i16 32)
-  br i1 %39, label %173, label %175
+  %150 = extractelement <2 x i32> %149, i64 0
+  %151 = extractelement <2 x i32> %149, i64 1
+  %152 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %150, i16 4)
+  %153 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %151, i16 4)
+  %154 = insertelement <2 x i32> undef, i32 %152, i64 0
+  %155 = insertelement <2 x i32> %154, i32 %153, i64 1
+  %156 = bitcast <2 x i32> %155 to i64
+  %157 = select i1 %74, i64 %156, i64 0
+  %158 = add i64 %157, %148
+  %159 = bitcast i64 %158 to <2 x i32>
+  %160 = extractelement <2 x i32> %159, i64 0
+  %161 = extractelement <2 x i32> %159, i64 1
+  %162 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %160, i16 8)
+  %163 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %161, i16 8)
+  %164 = insertelement <2 x i32> undef, i32 %162, i64 0
+  %165 = insertelement <2 x i32> %164, i32 %163, i64 1
+  %166 = bitcast <2 x i32> %165 to i64
+  %167 = select i1 %85, i64 %166, i64 0
+  %168 = add i64 %167, %158
+  %169 = bitcast i64 %168 to <2 x i32>
+  %170 = extractelement <2 x i32> %169, i64 0
+  %171 = extractelement <2 x i32> %169, i64 1
+  %172 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %170, i16 16)
+  %173 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %171, i16 16)
+  %174 = insertelement <2 x i32> undef, i32 %172, i64 0
+  %175 = insertelement <2 x i32> %174, i32 %173, i64 1
+  %176 = bitcast <2 x i32> %175 to i64
+  %177 = select i1 %96, i64 %176, i64 0
+  %178 = add i64 %177, %168
+  %179 = bitcast i64 %178 to <2 x i32>
+  %180 = extractelement <2 x i32> %179, i64 0
+  %181 = extractelement <2 x i32> %179, i64 1
+  %182 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %180, i16 32)
+  %183 = tail call i32 @air.simd_shuffle_up.u.i32(i32 %181, i16 32)
+  br i1 %39, label %184, label %186
 
-173:                                              ; preds = %115
-  %174 = bitcast ptr addrspace(3) %43 to ptr addrspace(3)
-  store i64 %167, ptr addrspace(3) %174, align 8
-  br label %175
+184:                                              ; preds = %126
+  %185 = bitcast ptr addrspace(3) %43 to ptr addrspace(3)
+  store i64 %178, ptr addrspace(3) %185, align 8
+  br label %186
 
-175:                                              ; preds = %113, %173, %115
+186:                                              ; preds = %124, %184, %126
   tail call void @air.wg.barrier(i32 2, i32 1)
-  br i1 %114, label %180, label %176
+  br i1 %125, label %191, label %187
 
-176:                                              ; preds = %175
-  %177 = bitcast ptr addrspace(3) %37 to ptr addrspace(3)
-  %178 = load i64, ptr addrspace(3) %177, align 8
-  %179 = add i64 %178, %109
-  br label %180
+187:                                              ; preds = %186
+  %188 = bitcast ptr addrspace(3) %37 to ptr addrspace(3)
+  %189 = load i64, ptr addrspace(3) %188, align 8
+  %190 = add i64 %189, %119
+  br label %191
 
-180:                                              ; preds = %175, %176
-  %181 = phi i64 [ %179, %176 ], [ %109, %175 ]
-  %182 = icmp slt i64 %18, %9
-  br i1 %182, label %183, label %185
+191:                                              ; preds = %186, %187
+  %192 = phi i64 [ %190, %187 ], [ %119, %186 ]
+  %193 = icmp slt i64 %18, %9
+  br i1 %193, label %194, label %196
 
-183:                                              ; preds = %180
-  %184 = bitcast ptr addrspace(1) %21 to ptr addrspace(1)
-  store i64 %181, ptr addrspace(1) %184, align 8
-  br label %185
+194:                                              ; preds = %191
+  %195 = bitcast ptr addrspace(1) %21 to ptr addrspace(1)
+  store i64 %192, ptr addrspace(1) %195, align 8
+  br label %196
 
-185:                                              ; preds = %180, %183
+196:                                              ; preds = %191, %194
   ret void
 }
 
@@ -241,7 +252,7 @@ attributes #1 = { mustprogress nocallback nocreateundeforpoison nofree nosync no
 !7 = !{i32 7, !"air.max_read_write_textures", i32 8}
 !8 = !{i32 7, !"air.max_samplers", i32 16}
 !9 = !{i32 2, !"SDK Version", [2 x i32] [i32 14, i32 2]}
-!10 = !{ptr @test_prefix_sum_block_prefix_su6A6A_80431ee0fe6925e8, !11, !12}
+!10 = !{ptr @test_prefix_sum_block_prefix_su6A6A_cc33cdcf094d1773, !11, !12}
 !11 = !{}
 !12 = !{!13, !14, !15, !16, !17, !18, !19}
 !13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"void", !"air.arg_name", !""}
@@ -249,14 +260,6 @@ attributes #1 = { mustprogress nocallback nocreateundeforpoison nofree nosync no
 !15 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !""}
 !16 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"thread_position_in_threadgroup"}
 !17 = !{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"threadgroup_position_in_grid"}
-!18 = !{i32 5, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"threads_per_threadgroup"}
-!19 = !{i32 6, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"thread_index_in_simdgroup"}
-!20 = !{i32 2, i32 6, i32 0}
-!21 = !{!"Metal", i32 3, i32 1, i32 0}
-!22 = !{!"air.compile.denorms_disable"}
-!23 = !{!"mojo-kernel"}
-!24 = !{!"MacVegaFork AIR backend (KGEN)"}
-, !"air.arg_type_name", !"uint3", !"air.arg_name", !"threadgroup_position_in_grid"}
 !18 = !{i32 5, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"threads_per_threadgroup"}
 !19 = !{i32 6, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"thread_index_in_simdgroup"}
 !20 = !{i32 2, i32 6, i32 0}

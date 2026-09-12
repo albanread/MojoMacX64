@@ -32,48 +32,125 @@ define void @matmul_matmul_kernel_Pointer6A6AoA6A6AcB_ea3dbc306a272fdb(ptr addrs
   %invariant.gep5 = getelementptr [4 x i8], ptr addrspace(1) %2, i64 %15
   %24 = getelementptr [4 x i8], ptr addrspace(3) @matmul_matmul_kernel_Pointer6A6AoA6A6AcB_ea3dbc306a272fdb._global_alloc_0._gpu_shared_mem, i64 %10
   %invariant.gep = getelementptr [4 x i8], ptr addrspace(3) @matmul_matmul_kernel_Pointer6A6AoA6A6AcB_ea3dbc306a272fdb._global_alloc_1._gpu_shared_mem, i64 %7
-  br label %25
+  %25 = getelementptr i8, ptr addrspace(3) %24, i64 4
+  %gep.1 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 64
+  %26 = getelementptr i8, ptr addrspace(3) %24, i64 8
+  %gep.2 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 128
+  %27 = getelementptr i8, ptr addrspace(3) %24, i64 12
+  %gep.3 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 192
+  %28 = getelementptr i8, ptr addrspace(3) %24, i64 16
+  %gep.4 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 256
+  %29 = getelementptr i8, ptr addrspace(3) %24, i64 20
+  %gep.5 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 320
+  %30 = getelementptr i8, ptr addrspace(3) %24, i64 24
+  %gep.6 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 384
+  %31 = getelementptr i8, ptr addrspace(3) %24, i64 28
+  %gep.7 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 448
+  %32 = getelementptr i8, ptr addrspace(3) %24, i64 32
+  %gep.8 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 512
+  %33 = getelementptr i8, ptr addrspace(3) %24, i64 36
+  %gep.9 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 576
+  %34 = getelementptr i8, ptr addrspace(3) %24, i64 40
+  %gep.10 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 640
+  %35 = getelementptr i8, ptr addrspace(3) %24, i64 44
+  %gep.11 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 704
+  %36 = getelementptr i8, ptr addrspace(3) %24, i64 48
+  %gep.12 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 768
+  %37 = getelementptr i8, ptr addrspace(3) %24, i64 52
+  %gep.13 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 832
+  %38 = getelementptr i8, ptr addrspace(3) %24, i64 56
+  %gep.14 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 896
+  %39 = getelementptr i8, ptr addrspace(3) %24, i64 60
+  %gep.15 = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 960
+  br label %40
 
-25:                                               ; preds = %5, %43
-  %26 = phi i64 [ 1, %5 ], [ %44, %43 ]
-  %27 = phi i64 [ 0, %5 ], [ %26, %43 ]
-  %28 = phi float [ 0.000000e+00, %5 ], [ %41, %43 ]
-  %29 = shl i64 %27, 4
-  %gep4 = getelementptr [4 x i8], ptr addrspace(1) %invariant.gep3, i64 %29
-  %30 = load float, ptr addrspace(1) %gep4, align 4
-  store float %30, ptr addrspace(3) %21, align 4
-  %31 = add i64 %29, %9
-  %.idx = shl i64 %31, 12
+40:                                               ; preds = %5, %40
+  %41 = phi i64 [ 1, %5 ], [ %112, %40 ]
+  %42 = phi i64 [ 0, %5 ], [ %41, %40 ]
+  %43 = phi float [ 0.000000e+00, %5 ], [ %111, %40 ]
+  %44 = shl i64 %42, 4
+  %gep4 = getelementptr [4 x i8], ptr addrspace(1) %invariant.gep3, i64 %44
+  %45 = load float, ptr addrspace(1) %gep4, align 4
+  store float %45, ptr addrspace(3) %21, align 4
+  %46 = add i64 %44, %9
+  %.idx = shl i64 %46, 12
   %gep6 = getelementptr i8, ptr addrspace(1) %invariant.gep5, i64 %.idx
-  %32 = load float, ptr addrspace(1) %gep6, align 4
-  store float %32, ptr addrspace(3) %22, align 4
+  %47 = load float, ptr addrspace(1) %gep6, align 4
+  store float %47, ptr addrspace(3) %22, align 4
   tail call void @air.wg.barrier(i32 2, i32 1)
-  br label %33
-
-33:                                               ; preds = %25, %33
-  %34 = phi i64 [ 0, %25 ], [ %36, %33 ]
-  %35 = phi float [ %28, %25 ], [ %41, %33 ]
-  %36 = add nuw nsw i64 %34, 1
-  %37 = getelementptr [4 x i8], ptr addrspace(3) %24, i64 %34
-  %.idx1 = shl nuw nsw i64 %34, 6
-  %gep = getelementptr i8, ptr addrspace(3) %invariant.gep, i64 %.idx1
-  %38 = load float, ptr addrspace(3) %37, align 4
-  %39 = load float, ptr addrspace(3) %gep, align 4
-  %40 = fmul contract float %38, %39
-  %41 = fadd contract float %35, %40
-  %42 = icmp eq i64 %36, 16
-  br i1 %42, label %43, label %33
-
-43:                                               ; preds = %33
+  %48 = load float, ptr addrspace(3) %24, align 4
+  %49 = load float, ptr addrspace(3) %invariant.gep, align 4
+  %50 = fmul contract float %48, %49
+  %51 = fadd contract float %43, %50
+  %52 = load float, ptr addrspace(3) %25, align 4
+  %53 = load float, ptr addrspace(3) %gep.1, align 4
+  %54 = fmul contract float %52, %53
+  %55 = fadd contract float %51, %54
+  %56 = load float, ptr addrspace(3) %26, align 4
+  %57 = load float, ptr addrspace(3) %gep.2, align 4
+  %58 = fmul contract float %56, %57
+  %59 = fadd contract float %55, %58
+  %60 = load float, ptr addrspace(3) %27, align 4
+  %61 = load float, ptr addrspace(3) %gep.3, align 4
+  %62 = fmul contract float %60, %61
+  %63 = fadd contract float %59, %62
+  %64 = load float, ptr addrspace(3) %28, align 4
+  %65 = load float, ptr addrspace(3) %gep.4, align 4
+  %66 = fmul contract float %64, %65
+  %67 = fadd contract float %63, %66
+  %68 = load float, ptr addrspace(3) %29, align 4
+  %69 = load float, ptr addrspace(3) %gep.5, align 4
+  %70 = fmul contract float %68, %69
+  %71 = fadd contract float %67, %70
+  %72 = load float, ptr addrspace(3) %30, align 4
+  %73 = load float, ptr addrspace(3) %gep.6, align 4
+  %74 = fmul contract float %72, %73
+  %75 = fadd contract float %71, %74
+  %76 = load float, ptr addrspace(3) %31, align 4
+  %77 = load float, ptr addrspace(3) %gep.7, align 4
+  %78 = fmul contract float %76, %77
+  %79 = fadd contract float %75, %78
+  %80 = load float, ptr addrspace(3) %32, align 4
+  %81 = load float, ptr addrspace(3) %gep.8, align 4
+  %82 = fmul contract float %80, %81
+  %83 = fadd contract float %79, %82
+  %84 = load float, ptr addrspace(3) %33, align 4
+  %85 = load float, ptr addrspace(3) %gep.9, align 4
+  %86 = fmul contract float %84, %85
+  %87 = fadd contract float %83, %86
+  %88 = load float, ptr addrspace(3) %34, align 4
+  %89 = load float, ptr addrspace(3) %gep.10, align 4
+  %90 = fmul contract float %88, %89
+  %91 = fadd contract float %87, %90
+  %92 = load float, ptr addrspace(3) %35, align 4
+  %93 = load float, ptr addrspace(3) %gep.11, align 4
+  %94 = fmul contract float %92, %93
+  %95 = fadd contract float %91, %94
+  %96 = load float, ptr addrspace(3) %36, align 4
+  %97 = load float, ptr addrspace(3) %gep.12, align 4
+  %98 = fmul contract float %96, %97
+  %99 = fadd contract float %95, %98
+  %100 = load float, ptr addrspace(3) %37, align 4
+  %101 = load float, ptr addrspace(3) %gep.13, align 4
+  %102 = fmul contract float %100, %101
+  %103 = fadd contract float %99, %102
+  %104 = load float, ptr addrspace(3) %38, align 4
+  %105 = load float, ptr addrspace(3) %gep.14, align 4
+  %106 = fmul contract float %104, %105
+  %107 = fadd contract float %103, %106
+  %108 = load float, ptr addrspace(3) %39, align 4
+  %109 = load float, ptr addrspace(3) %gep.15, align 4
+  %110 = fmul contract float %108, %109
+  %111 = fadd contract float %107, %110
   tail call void @air.wg.barrier(i32 2, i32 1)
-  %44 = add i64 %26, 1
-  %45 = icmp eq i64 %26, 64
-  br i1 %45, label %46, label %25
+  %112 = add i64 %41, 1
+  %113 = icmp eq i64 %41, 64
+  br i1 %113, label %114, label %40
 
-46:                                               ; preds = %43
-  %47 = getelementptr inbounds nuw [4 x i8], ptr addrspace(1) %0, i64 %20
-  %48 = getelementptr inbounds nuw [4 x i8], ptr addrspace(1) %47, i64 %15
-  store float %41, ptr addrspace(1) %48, align 4
+114:                                              ; preds = %40
+  %115 = getelementptr inbounds nuw [4 x i8], ptr addrspace(1) %0, i64 %20
+  %116 = getelementptr inbounds nuw [4 x i8], ptr addrspace(1) %115, i64 %15
+  store float %111, ptr addrspace(1) %116, align 4
   ret void
 }
 
