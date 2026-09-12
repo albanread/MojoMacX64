@@ -3313,3 +3313,18 @@ before the pipeline cleaned what the optimiser was reasoning with.
 Deferred with the plan (ADOPTION_SPRINTS-II.md W6): gamepane + the 15
 examples that need it (shared-storage decision), be6e6b19's
 encoder-per-batch ring, air-lower, the corpus data.
+
+## 2026-09-12 — W7 dist rebuilt; one known issue recorded
+
+release.sh rebuilt dist/MojoMacX64 with the W-series toolchain; check-
+dist green everywhere except the debugger-authorization check (the
+standing human-at-keyboard item). Smoke: hello --run executes; mandelbrot
+--build cold-compiles in 21s and links.
+
+KNOWN ISSUE, not new but now precisely bounded: `cocoamojo --run` on the
+GPU+GUI mandelbrot spent 38+ CPU-minutes in elaboration without
+completing (killed; it was progressing, not deadlocked). hello --run and
+mandelbrot --build each take ~15-21s cold. The documented interface on
+this fork is build+run -- `mojo run` never could JIT the VegaRT symbols
+(V0 journal) -- so nothing regressed, but the JIT path's pathology on
+AppKit+GPU programs is worth a follow-up if anyone tries to use it.
