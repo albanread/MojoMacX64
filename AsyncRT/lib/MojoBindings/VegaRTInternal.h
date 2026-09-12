@@ -28,6 +28,8 @@ const char *VegaRTMetal_createSubBuffer(VRMetalBuf **out, void **devAddr,
                                         size_t bytes);
 void VegaRTMetal_destroyBuffer(VRMetalBuf *buf);
 void *VegaRTMetal_hostPtr(VRMetalBuf *buf);
+const char *VegaRTMetal_mtlBuffer(VRMetalBuf *buf, void **out,
+                                  size_t *offset);
 const char *VegaRTMetal_copyHtoD(VRMetalBuf *dst, const void *src, size_t bytes);
 const char *VegaRTMetal_copyDtoH(void *dst, VRMetalBuf *src, size_t bytes);
 const char *VegaRTMetal_copyDtoD(VRMetalBuf *dst, VRMetalBuf *src, size_t bytes);

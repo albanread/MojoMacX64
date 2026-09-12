@@ -3244,3 +3244,36 @@ Measured on this card, the W4 gates:
 Goldens note: the V1 goldens are superseded by D24's deliberate codegen
 change; regenerating them is folded into the W7 closeout (one refresh,
 post-W5).
+
+## 2026-09-12 — W5: the runtime commits when the GPU goes idle (c6977da7, 034267ed, d6d243fc, 97ede903-AsyncRT)
+
+- c6977da7: AsyncRT_DeviceBuffer_metal_buffer/_metal_offset +
+  VegaRTMetal_mtlBuffer, transplanted 1:1. The Vega caveat is in the
+  comment: plain buffers here are StorageModePrivate in HBM2 (the sister
+  fork's are Shared), so host visibility stays hostPtr's question; the
+  accessor is for GPU-side texture views.
+- 034267ed: startTimer/stopTimer and enqueueHostFunc drain first. Bare
+  CPU timestamps measured only the ENCODING (~9us for a kernel whose
+  output was not yet written); the stdlib's execution_time() assumes
+  CUDA-style event semantics. The empty-fence drop was already ours.
+- d6d243fc: idle-commit batching — commit at the dispatch that finds the
+  GPU idle (one status query) + a completion handler on every committed
+  batch that commits whatever is open when the GPU runs dry with the host
+  away (gate struct so a late handler cannot touch a destroyed context;
+  try-lock + idleSignal so waitUntilCompleted cannot deadlock its own
+  handler). Our per-dispatch encoders and drain-based backpressure kept:
+  the encoder-per-batch restructure is be6e6b19's, still deferred.
+  VEGART_IDLE_COMMIT=0 restores the fixed 64-batch for A/B.
+- 97ede903's AsyncRT review fixes, now that their base is in: an
+  AutoreleasePool scope over every buffer/encoder-creating path (Metal
+  hands back autoreleased objects; on a pool-less worker thread they
+  leaked for the life of the process — a per-frame leak at 60 Hz);
+  VREvent retains its context; stream-synchronize/waitForEvent drain
+  instead of returning VR_OK (an ordering hole once launches queue);
+  enqueue_wait_for_context drains the other context.
+
+Gates: launch bench 4.1/26/87 us (best default-mode number yet; idle
+A/B at 4.6 — the tight bench loop fills batches anyway, the soak is the
+correctness evidence), lifetime stress 100/100 under the validation
+layer and 50/50 re-run after the pool scopes, kernel suite + probes
+8/8, matmul PASS.

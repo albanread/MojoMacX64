@@ -133,6 +133,11 @@ struct VRFunction : RefCounted {
 };
 
 struct VREvent : RefCounted {
+  // Retained, like VRStream::ctx, so synchronizing an event outliving the
+  // scope that made it cannot dangle. Null only for an event nobody recorded.
+  VRContext *ctx = nullptr;
+
+  ~VREvent();
   std::atomic<uint64_t> recordedNs{0};
 };
 
@@ -160,6 +165,20 @@ extern "C" void AsyncRT_DeviceContext_release(const DeviceContext *ctx);
 
 namespace {
 VRStream::~VRStream() { AsyncRT_DeviceContext_release(ctx); }
+
+extern "C" void AsyncRT_DeviceContext_retain(const DeviceContext *ctx);
+VREvent::~VREvent() {
+  if (ctx)
+    AsyncRT_DeviceContext_release(ctx);
+}
+
+// Adopt a context on an event, retaining it once.
+void vrEventAdoptContext(VREvent *ev, const VRContext *ctx) {
+  if (!ctx || ev->ctx)
+    return;
+  AsyncRT_DeviceContext_retain(ctx);
+  ev->ctx = const_cast<VRContext *>(ctx);
+}
 
 VRBuffer::~VRBuffer() {
   if (mtl)
@@ -662,21 +681,42 @@ extern "C" void AsyncRT_DeviceStream_release(const DeviceStream *stream) {
   vrRelease(const_cast<VRStream *>(stream));
 }
 
-extern "C" const char *AsyncRT_DeviceStream_synchronize(const DeviceStream *) {
-  return VR_OK;
+extern "C" const char *
+AsyncRT_DeviceStream_synchronize(const DeviceStream *stream) {
+  // Was `return VR_OK`, which was vacuously right while every launch ran to
+  // completion inside the enqueue call. Launches are queued and batched now,
+  // so returning without draining is a silent ordering hole: the caller
+  // believes the stream is idle and reads a buffer the GPU has not written.
+  //
+  // There is one queue per context (numStreams == 1), so draining the context
+  // drains this stream. Conservative if streams ever multiply -- it would then
+  // wait for more than asked, never less.
+  if (!stream || !stream->ctx)
+    return VR_OK;
+  return AsyncRT_DeviceContext_synchronize(stream->ctx);
 }
 
 extern "C" const char *
-AsyncRT_DeviceStream_enqueueHostFunc(const DeviceStream *, void (*fn)(void *),
-                                     void *userData) {
-  fn(userData); // synchronous backend: run it now
+AsyncRT_DeviceStream_enqueueHostFunc(const DeviceStream *stream,
+                                     void (*fn)(void *), void *userData) {
+  // A host callback is ordered after everything already enqueued on the
+  // stream. The Metal queue does not promise that a host function runs after
+  // prior GPU work the way CUDA's stream callbacks do, so drain first and
+  // run it in place: same ordering guarantee, caller's thread, no handler,
+  // exactly ordered.
+  if (stream && stream->ctx)
+    if (const char *e = AsyncRT_DeviceContext_synchronize(stream->ctx))
+      return e;
+  fn(userData);
   return VR_OK;
 }
 
 extern "C" const char *
 AsyncRT_DeviceContext_eventCreate(const DeviceEvent **result,
-                                  const DeviceContext *, unsigned int) {
-  *result = new VREvent();
+                                  const DeviceContext *ctx, unsigned int) {
+  auto *ev = new VREvent();
+  vrEventAdoptContext(ev, ctx);
+  *result = ev;
   return VR_OK;
 }
 
@@ -690,14 +730,30 @@ AsyncRT_DeviceContext_enqueue_event(const DeviceEvent **result,
 }
 
 extern "C" const char *
-AsyncRT_DeviceStream_eventRecord(const DeviceStream *, const DeviceEvent *event) {
-  const_cast<VREvent *>(event)->recordedNs = nowNs();
+AsyncRT_DeviceStream_eventRecord(const DeviceStream *stream,
+                                 const DeviceEvent *event) {
+  auto *ev = const_cast<VREvent *>(event);
+  ev->recordedNs = nowNs();
+  // Remember which queue the event marks a point in, so synchronizing it can
+  // drain that queue rather than assuming completion.
+  if (stream)
+    vrEventAdoptContext(ev, stream->ctx);
   return VR_OK;
 }
 
 extern "C" const char *
-AsyncRT_DeviceStream_waitForEvent(const DeviceStream *, const DeviceEvent *) {
-  return VR_OK; // already complete
+AsyncRT_DeviceStream_waitForEvent(const DeviceStream *stream,
+                                  const DeviceEvent *) {
+  // "already complete" held only while launches were synchronous. With one
+  // queue per context, draining it puts this stream after anything the event
+  // marks -- coarser than a GPU-side wait, but correct, and the ordering the
+  // caller asked for actually happens.
+  //
+  // TODO: a real MTLSharedEvent wait would let the GPU order this without a
+  // host stall. Worth doing when a second queue exists; pointless before.
+  if (stream && stream->ctx)
+    return AsyncRT_DeviceContext_synchronize(stream->ctx);
+  return VR_OK;
 }
 
 extern "C" const char *AsyncRT_DeviceEvent_synchronize(const DeviceEvent *) {
@@ -714,7 +770,18 @@ extern "C" void AsyncRT_DeviceEvent_release(const DeviceEvent *event) {
 
 extern "C" const char *
 AsyncRT_DeviceContext_startTimer(const DeviceTimer **result,
-                                 const DeviceContext *) {
+                                 const DeviceContext *ctx) {
+  // Timers bracket GPU work: the stdlib's execution_time() (and Bencher on
+  // top of it) calls startTimer, enqueues the body, and calls stopTimer with
+  // no synchronize in between. On CUDA the timer is a pair of stream events,
+  // so the interval covers execution. Here the launches are queued and
+  // batched, and bare CPU timestamps measured only the encoding -- a probe
+  // reported ~9 us for a kernel whose output had not yet been written.
+  // Drain on both sides: start excludes work queued before the timer, stop
+  // includes everything queued inside it. A deferred kernel error surfaces
+  // through the timer call, which is the same place CUDA would report it.
+  if (const char *e = AsyncRT_DeviceContext_synchronize(ctx))
+    return e;
   auto *t = new VRTimer();
   t->startNs = nowNs();
   *result = t;
@@ -722,8 +789,11 @@ AsyncRT_DeviceContext_startTimer(const DeviceTimer **result,
 }
 
 extern "C" const char *
-AsyncRT_DeviceContext_stopTimer(int64_t *elapsed_nanos, const DeviceContext *,
+AsyncRT_DeviceContext_stopTimer(int64_t *elapsed_nanos,
+                                const DeviceContext *ctx,
                                 const DeviceTimer *timer) {
+  if (const char *e = AsyncRT_DeviceContext_synchronize(ctx))
+    return e;
   *elapsed_nanos = static_cast<int64_t>(nowNs() - timer->startNs);
   return VR_OK;
 }
@@ -835,6 +905,31 @@ AsyncRT_DeviceContext_metal_device(void **result, const DeviceContext *ctx) {
   if (!ctx->metal)
     return vrErrorf("VegaRT: metal_device on non-metal context");
   return VegaRTMetal_mtlDevice(ctx->metal, result);
+}
+
+// The id<MTLBuffer> behind a device buffer, plus its offset within that
+// buffer (non-zero only for a sub-buffer view). The counterpart of
+// metal_device above, and the other half of what a caller needs to make a
+// Metal texture over memory a Mojo kernel writes.
+extern "C" const char *
+AsyncRT_DeviceBuffer_metal_buffer(void **result, const DeviceBuffer *buffer) {
+  if (!buffer->mtl)
+    return vrErrorf("VegaRT: metal_buffer on a non-metal buffer");
+  return VegaRTMetal_mtlBuffer(buffer->mtl, result, nullptr);
+}
+
+// The view offset within that buffer -- non-zero only for a sub-buffer.
+// Split from metal_buffer above rather than returned beside it: the shape
+// that works from Mojo is hostPtr's, one out-parameter and the handle.
+extern "C" size_t
+AsyncRT_DeviceBuffer_metal_offset(const DeviceBuffer *buffer) {
+  if (!buffer->mtl)
+    return 0;
+  void *ignored = nullptr;
+  size_t off = 0;
+  if (VegaRTMetal_mtlBuffer(buffer->mtl, &ignored, &off))
+    return 0;
+  return off;
 }
 
 VR_STUB_ERR(AsyncRT_DeviceContext_selectStream)

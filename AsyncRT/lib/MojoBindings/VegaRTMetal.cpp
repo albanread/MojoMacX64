@@ -25,6 +25,8 @@
 #include <map>
 #include <mutex>
 #include <strings.h>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -91,6 +93,27 @@ bool batchedLaunchEnabled() {
   return on;
 }
 
+/// Whether a batched dispatch commits at once when the GPU is idle.
+///
+/// A fixed 64-dispatch batch held short workloads hostage: three kernels
+/// enqueued before a stretch of CPU work sat unsubmitted, and the GPU sat
+/// idle, until the CPU came back and either enqueued a 64th dispatch or
+/// synchronized. Batching only buys anything while the GPU is busy -- it
+/// amortises commits and keeps one buffer open behind work that is still
+/// running. When nothing is running there is nothing to hide behind, so the
+/// batch is committed at the dispatch that finds the GPU idle, and a
+/// completion handler on every committed batch commits whatever is open when
+/// the GPU runs dry with the host away (see addIdleCommitHandlerLocked). The
+/// dispatches issued while a batch runs accumulate behind it and go out the
+/// moment it completes: batch size follows kernel duration instead of a
+/// constant. VEGART_IDLE_COMMIT=0 restores the fixed batch for A/B
+/// measurement.
+bool idleCommitEnabled() {
+  static const bool on =
+      environmentFlag("VEGART_IDLE_COMMIT", "APPLEGPU_IDLE_COMMIT", true);
+  return on;
+}
+
 /// Dispatches encoded into one command buffer before it is committed, and
 /// committed-but-unwaited buffers kept before the oldest is reaped. The
 /// sister fork bounded both at its long-standing 64-dispatch backpressure.
@@ -137,6 +160,19 @@ constexpr unsigned long kStoragePrivate = 2ul << 4;
 // Structures
 //===----------------------------------------------------------------------===//
 
+/// What a completion handler holds instead of the context it was made for.
+///
+/// Metal may run a batch's completion handler after the context that
+/// committed it has been destroyed. The handler therefore captures this
+/// gate, shared with the context, and destroyContext nulls `ctx` under the
+/// gate's mutex before deleting; a handler that arrives later finds nothing
+/// to do. Lock order is gate, then VRMetalCtx::mu; nothing takes them the
+/// other way round.
+struct VRMetalGate {
+  std::mutex mu;
+  VRMetalCtx *ctx = nullptr;
+};
+
 struct VRMetalCtx {
   id device = nullptr; // id<MTLDevice>, retained by MTLCopyAllDevices
   id queue = nullptr;  // id<MTLCommandQueue>
@@ -159,6 +195,12 @@ struct VRMetalCtx {
   // are released once waited.
   std::mutex mu;
   std::vector<id> pending;    // committed, not yet waited
+  /// Shared with every batch's completion handler; see VRMetalGate.
+  std::shared_ptr<VRMetalGate> gate;
+  /// Set by a completion handler that found the GPU idle but could not take
+  /// `mu` (the host was mid-launch or mid-drain). The next launch consumes it
+  /// and commits its batch, so the idle moment is never lost to the race.
+  std::atomic<bool> idleSignal{false};
   id openBatch = nullptr;     // encoding, not yet committed
   size_t openBatchDispatches = 0;
   std::string deferredError;  // first async failure, surfaced at next drain
@@ -260,12 +302,61 @@ id resolveAddress(uint64_t addr, size_t *offsetOut) {
 
 /// Commit the open batch and move its retained ownership to `pending`.
 /// Caller holds `ctx->mu`.
+void commitOpenBatchLocked(VRMetalCtx *ctx);
+
+/// Arrange for the open batch to be committed when `cb` completes and the
+/// GPU is otherwise idle. The caller holds `ctx->mu`; `cb` is not yet
+/// committed (Metal requires handlers to be added before commit).
+///
+/// The handler runs on a Metal thread. It only TRIES the context lock:
+/// waitUntilCompleted in a drain can invoke this buffer's handler before it
+/// returns to the thread that holds `mu`, and a blocking lock there would
+/// deadlock. When the lock is busy the host is inside the runtime and will
+/// commit on its own -- a drain commits everything, and a launch checks
+/// idleSignal -- so the handler only leaves that flag behind.
+///
+/// "Idle" is decided without a status query: if this buffer is still the
+/// newest committed one when it completes, nothing is queued behind it. If
+/// something is, that buffer's own handler takes over.
+void addIdleCommitHandlerLocked(VRMetalCtx *ctx, id cb) {
+  std::shared_ptr<VRMetalGate> gate = ctx->gate;
+  void (^handler)(id) = ^(id done) {
+    std::lock_guard<std::mutex> gateLock(gate->mu);
+    VRMetalCtx *c = gate->ctx;
+    if (!c)
+      return; // context destroyed; nothing to commit
+    std::unique_lock<std::mutex> lock(c->mu, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      c->idleSignal.store(true);
+      return;
+    }
+    if (c->openBatch && (c->pending.empty() || c->pending.back() == done)) {
+      if (::getenv("VEGART_TRACE_LAUNCH") || ::getenv("APPLEGPU_TRACE_LAUNCH"))
+        fprintf(stderr, "[vegart] idle handler: committing open batch\n");
+      commitOpenBatchLocked(c);
+    }
+  };
+  msg<void>(cb, "addCompletedHandler:", handler);
+}
+
+/// Whether nothing committed is still executing. The caller holds `ctx->mu`.
+/// Completed = 4, Error = 5 (MTLCommandBufferStatus); an errored buffer is
+/// idle too, and its failure surfaces when it is retired.
+bool gpuIdleLocked(VRMetalCtx *ctx) {
+  if (ctx->idleSignal.exchange(false))
+    return true; // a handler saw the GPU run dry while we held the lock
+  return ctx->pending.empty() ||
+         msg<unsigned long>(ctx->pending.back(), "status") >= 4ul;
+}
+
 void commitOpenBatchLocked(VRMetalCtx *ctx) {
   if (!ctx->openBatch)
     return;
   if (::getenv("VEGART_TRACE_LAUNCH") || ::getenv("APPLEGPU_TRACE_LAUNCH"))
     fprintf(stderr, "[vegart] commit batch dispatches=%zu\n",
             ctx->openBatchDispatches);
+  if (idleCommitEnabled())
+    addIdleCommitHandlerLocked(ctx, ctx->openBatch);
   msg<void>(ctx->openBatch, "commit");
   ctx->pending.push_back(ctx->openBatch);
   ctx->openBatch = nullptr;
@@ -316,7 +407,41 @@ struct BlitOp {
   uint8_t fillValue = 0;
 };
 
+// Declared rather than included: this file drives the Objective-C runtime
+// through objc_msgSend casts (the metal-cpp technique) and is compiled as
+// plain C++, so it does not get the ObjC compiler's @autoreleasepool.
+extern "C" void *objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void *);
+
+/// A scope that owns the autoreleased objects created inside it.
+///
+/// Metal hands back autoreleased objects from `commandBuffer`,
+/// `computeCommandEncoder` and `blitCommandEncoder`, and there was no pool
+/// anywhere in this runtime. On a thread that has one -- AppKit's main thread
+/// does -- they drain at the end of the event loop iteration and nobody
+/// notices. On a worker thread that does not, they are never released at all:
+/// the objects accumulate for the life of the process, and the runtime logs
+/// "autoreleased with no pool in place - just leaking".
+///
+/// Costs nothing where a pool already exists (a nested pool is a pointer bump)
+/// and bounds a per-frame leak where one does not, which is what a 60 Hz
+/// caller and the IDE actually run into. Tests never noticed because they
+/// launch a handful of dispatches and exit.
+///
+/// Safe here specifically because every command buffer that outlives its
+/// creating call is explicitly retained first -- `openBatch` at its creation,
+/// and the async buffer before `pending.push_back`. Draining the pool releases
+/// only the transients.
+struct AutoreleasePool {
+  void *token;
+  AutoreleasePool() : token(objc_autoreleasePoolPush()) {}
+  ~AutoreleasePool() { objc_autoreleasePoolPop(token); }
+  AutoreleasePool(const AutoreleasePool &) = delete;
+  AutoreleasePool &operator=(const AutoreleasePool &) = delete;
+};
+
 const char *runBlitOp(VRMetalCtx *ctx, const BlitOp &op) {
+  AutoreleasePool pool;
   // Queued kernels come first in queue order, and this blit's own wait then
   // covers them too. Draining (rather than merely committing) also lets a
   // deferred launch error surface HERE, before a copy whose input that
@@ -449,6 +574,8 @@ const char *VegaRTMetal_createContext(VRMetalCtx **out, int id_,
                      excluded.c_str());
   }
   auto *ctx = new VRMetalCtx();
+  ctx->gate = std::make_shared<VRMetalGate>();
+  ctx->gate->ctx = ctx;
   ctx->device = devices[static_cast<size_t>(id_)];
   ctx->queue = msg<id>(ctx->device, "newCommandQueue");
   if (!ctx->queue) {
@@ -470,6 +597,13 @@ void VegaRTMetal_destroyContext(VRMetalCtx *ctx) {
   if (!ctx)
     return;
   drainPending(ctx); // teardown may not strand queued work
+  // A batch's completion handler may still run after this returns, and it
+  // holds the gate -- not the context. Null the back-pointer under the
+  // gate's mutex so a late handler finds nothing to touch.
+  {
+    std::lock_guard<std::mutex> gateLock(ctx->gate->mu);
+    ctx->gate->ctx = nullptr;
+  }
   objcRelease(ctx->queue);
   delete ctx;
 }
@@ -480,6 +614,7 @@ const char *VegaRTMetal_mtlDevice(VRMetalCtx *ctx, void **out) {
 }
 
 const char *VegaRTMetal_synchronize(VRMetalCtx *ctx) {
+  AutoreleasePool pool;
   // Draining the queue IS the serialization now, and it is also where a
   // deferred launch error finally gets a voice.
   return drainPending(ctx);
@@ -594,6 +729,31 @@ void *VegaRTMetal_hostPtr(VRMetalBuf *buf) {
   drainPending(buf->ctx);
   char *contents = msg<char *>(buf->buffer, "contents");
   return contents ? contents + buf->offset : nullptr;
+}
+
+// The id<MTLBuffer> behind a device buffer, and the view's offset within it.
+//
+// A caller can hand these bytes to a texture view the render pipeline reads
+// -- the game-pane shape. A sub-buffer is a view into its parent, so the
+// offset is part of the answer: a caller making a texture over it must add
+// it to the byte offset it passes. On THIS backend the plain enqueue buffers
+// are StorageModePrivate in HBM2 (the sister fork's are Shared on unified
+// memory), so whether the CPU may touch the contents is a separate question
+// -- VegaRTMetal_hostPtr answers that one (null for private) -- and a
+// texture view over a private buffer is legal for the GPU alone.
+const char *VegaRTMetal_mtlBuffer(VRMetalBuf *buf, void **out,
+                                  size_t *offset) {
+  if (!buf)
+    return vrmErrorf("VegaRT[metal]: mtlBuffer on a null buffer");
+  // A dispatch may still be in flight, and the caller is about to hand these
+  // bytes to a texture the render pipeline will read this frame. Drain for
+  // the same reason hostPtr does.
+  if (const char *e = drainPending(buf->ctx))
+    return e;
+  *out = buf->buffer;
+  if (offset)
+    *offset = buf->offset;
+  return nullptr;
 }
 
 const char *VegaRTMetal_copyHtoD(VRMetalBuf *dst, const void *src,
@@ -752,6 +912,7 @@ const char *VegaRTMetal_loadFunction(VRMetalFunc **out, VRMetalCtx *ctx,
                                      const char *functionName,
                                      const char *data, size_t dataLen,
                                      int32_t maxDynamicSharedBytes) {
+  AutoreleasePool pool;
   id library = nullptr;
   id nserr = nullptr;
   bool fromMTLB = dataLen >= 4 && memcmp(data, "MTLB", 4) == 0;
@@ -883,6 +1044,7 @@ const char *VegaRTMetal_launch(VRMetalCtx *ctx, VRMetalFunc *fn,
                                uint32_t sharedMemBytes, void *const *argAddrs,
                                const uint64_t *argSizes,
                                const bool *argIsDevicePtr, uint32_t argc) {
+  AutoreleasePool pool;
   // Metal can silently no-op a dispatch whose threadgroup is too large for
   // the pipeline (SDL #15241); validate against the pipeline's own limit and
   // fail loudly instead.
@@ -1107,9 +1269,19 @@ const char *VegaRTMetal_launch(VRMetalCtx *ctx, VRMetalFunc *fn,
   msg<void>(enc, "endEncoding");
 
   if (batching) {
-    // Stay queued. The buffer commits when it is full, and its completion is
-    // observed at the next drain -- synchronize, a copy, a host pointer.
-    if (++ctx->openBatchDispatches >= kMaxBatchDispatches)
+    // Stay queued. The buffer commits when it is full, or when the GPU is
+    // idle (idleCommitEnabled: work held back from an idle GPU is pure
+    // latency); its completion is observed at the next drain -- synchronize,
+    // a copy, a host pointer.
+    //
+    // Idle means the newest committed buffer has completed; buffers on one
+    // queue complete in commit order, so the rest have too. One status query
+    // per dispatch. A batch opened behind a busy GPU and then left for CPU
+    // work is not stranded: the running buffer's completion handler commits
+    // it (addIdleCommitHandlerLocked).
+    ++ctx->openBatchDispatches;
+    if (ctx->openBatchDispatches >= kMaxBatchDispatches ||
+        (idleCommitEnabled() && gpuIdleLocked(ctx)))
       commitOpenBatchLocked(ctx);
     // Backpressure: never hold more than a few committed buffers in flight;
     // reap the oldest outside the lock so encoding never waits on the GPU.
