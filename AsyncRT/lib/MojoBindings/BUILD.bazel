@@ -29,3 +29,18 @@ modular_cc_binary(
     srcs = ["vegart_metal_smoke.c"],
     deps = [":MojoBindings"],
 )
+
+# Compiled-function cache gate. Compiles VegaRT.cpp directly against stubbed
+# VegaRTMetal_* entry points rather than depending on :MojoBindings, because
+# the point is to run the cache with no Metal device: on this Mac a GPU hang
+# takes the display GPU with it, so the cache's own invariants -- hit, miss,
+# shared handle, refcount, first-load race, teardown order -- are checked on
+# the CPU and only the kernels themselves need the Vega II.
+modular_cc_binary(
+    name = "vegart_fncache_test",
+    srcs = [
+        "VegaRT.cpp",
+        "VegaRTInternal.h",
+        "vegart_fncache_test.cpp",
+    ],
+)
