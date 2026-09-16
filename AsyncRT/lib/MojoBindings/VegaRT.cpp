@@ -38,6 +38,7 @@
 #include <mutex>
 #include <string>
 #include <time.h>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -100,6 +101,8 @@ struct VRStream : RefCounted {
   ~VRStream();
 };
 
+struct VRFunction;
+
 struct VRContext : RefCounted {
   int id = 0;
   std::string api;       // "cpu" or "metal"
@@ -108,11 +111,26 @@ struct VRContext : RefCounted {
   VRStream *defaultStream = nullptr;
   VRMetalCtx *metal = nullptr; // set when api == "metal"
 
+  // The compiled-function cache. Without it, `compile_function` -- and so
+  // the `ctx.enqueue_function[kernel](...)` template form the canonical
+  // benches and every example use -- built a fresh MTLLibrary, MTLFunction
+  // and MTLComputePipelineState on EVERY call, walked the pipeline
+  // reflection, and then released all three when the temporary
+  // DeviceFunction died at scope exit. That load-and-destroy pair is the
+  // 22.3 us `compile_function` cost on this machine and about 73% of the
+  // 30.5 us the template form pays over a precompiled handle.
+  //
+  // The cache owns one reference per entry and hands every caller its own
+  // through vrRetain, so a cached VRFunction is never destroyed by
+  // AsyncRT_DeviceFunction_release -- only by ~VRContext. It holds no
+  // reference back to the context, so there is no cycle.
+  //
+  // `fnMu` is a leaf: it is never held across a VegaRTMetal_* call.
+  mutable std::mutex fnMu;
+  mutable std::unordered_map<std::string, VRFunction *> fnCache;
+
   VRContext() { defaultStream = new VRStream{{}, this}; }
-  ~VRContext() {
-    vrRelease(defaultStream);
-    VegaRTMetal_destroyContext(metal);
-  }
+  ~VRContext(); // out of line: it releases VRFunctions, defined below
 };
 
 struct VRBuffer : RefCounted {
@@ -165,6 +183,87 @@ extern "C" void AsyncRT_DeviceContext_release(const DeviceContext *ctx);
 
 namespace {
 VRStream::~VRStream() { AsyncRT_DeviceContext_release(ctx); }
+
+// The cache is released AFTER VegaRTMetal_destroyContext, whose first act is
+// drainPending: no command buffer can still be referencing a pipeline state
+// by the time we drop our last reference to it. VRMetalFunc holds no pointer
+// back into VRMetalCtx, so destroying functions after the context is gone
+// touches nothing stale -- it is three objcReleases and a delete.
+VRContext::~VRContext() {
+  vrRelease(defaultStream);
+  VegaRTMetal_destroyContext(metal);
+  for (auto &entry : fnCache)
+    vrRelease(entry.second);
+  fnCache.clear();
+}
+
+/// A 64-bit hash of the module bytes, for the one caller that gives us no
+/// module name. A multiply-xorshift mix over 8-byte words: not cryptographic
+/// and not needing to be, since the function name and the byte length are in
+/// the key as well. Adopted unchanged from the sibling AppleGPU fork, where
+/// it has carried this same cache since be6e6b19.
+uint64_t hashModuleBytes(const char *data, size_t len) {
+  uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)len;
+  size_t i = 0;
+  if (data) {
+    for (; i + 8 <= len; i += 8) {
+      uint64_t w;
+      memcpy(&w, data + i, 8);
+      h ^= w;
+      h *= 0xBF58476D1CE4E5B9ull;
+      h ^= h >> 31;
+    }
+    uint64_t tail = 0;
+    for (size_t k = 0; i + k < len; ++k)
+      tail |= (uint64_t)(unsigned char)data[i + k] << (8 * k);
+    h ^= tail;
+  }
+  h *= 0x94D049BB133111EBull;
+  h ^= h >> 29;
+  return h;
+}
+
+/// The cache key for one compiled function.
+///
+/// The hot path does NO hashing. `moduleName` is already the compiler's
+/// XXH3-128 of the exact bytes it hands us as `data`: KGENCompiler.cpp's
+/// getXXH3Hash stamps `moduleNames[kind]` from the very `contents[kind]`
+/// buffer that becomes `asm`, and Elaborator.cpp reads both out of the
+/// offload struct under the same emissionKind -- so the pair cannot drift.
+/// Mojo forwards it as `_func_impl.module_name` from
+/// _device_context_extras.mojo. That identity is load-bearing: if a caller
+/// ever passes a module name that is stable across differing bytes, this
+/// cache would hand back the wrong kernel. `dataLen` is in the key as a
+/// cheap second opinion.
+///
+/// DeviceFunction's asm-string constructor (device_context.mojo:3759) passes
+/// an empty module name, and the bytes arrive in a fresh String whose
+/// address is no identity, so that path -- and only that path -- hashes.
+/// The 'M'/'H' prefix keeps the two key spaces apart.
+///
+/// debugLevel and optimizationLevel are absent because this backend ignores
+/// them (loadFunction voids both). Should either ever reach Metal, it must
+/// join this key.
+std::string functionCacheKey(const char *moduleName, const char *functionName,
+                             const char *data, size_t len,
+                             int32_t maxDynamicShared) {
+  std::string key;
+  if (moduleName && *moduleName) {
+    key.reserve(strlen(moduleName) + 64);
+    key += 'M';
+    key += moduleName;
+  } else {
+    char h[24];
+    snprintf(h, sizeof h, "H%016llx",
+             (unsigned long long)hashModuleBytes(data, len));
+    key += h;
+  }
+  char suffix[48];
+  snprintf(suffix, sizeof suffix, "|%zu|%d|", len, (int)maxDynamicShared);
+  key += suffix;
+  key += functionName ? functionName : "";
+  return key;
+}
 
 extern "C" void AsyncRT_DeviceContext_retain(const DeviceContext *ctx);
 VREvent::~VREvent() {
@@ -824,19 +923,52 @@ extern "C" const char *AsyncRT_DeviceContext_loadFunction(
     const char *moduleName, const char *functionName, const char *data,
     size_t dataLen, int32_t maxDynamicSharedBytes, const char *debugLevel,
     int32_t optimizationLevel) {
-  (void)moduleName;
   (void)debugLevel;
   (void)optimizationLevel;
   if (!ctx->metal)
     return vrErrorf("VegaRT: loadFunction requires a metal context (api is "
                     "'%s')",
                     ctx->api.c_str());
+
+  // Lookup, then load. See VRContext::fnCache for why this exists and
+  // functionCacheKey for why the key is nearly free to compute.
+  const std::string key = functionCacheKey(moduleName, functionName, data,
+                                           dataLen, maxDynamicSharedBytes);
+  {
+    std::lock_guard<std::mutex> lock(ctx->fnMu);
+    auto it = ctx->fnCache.find(key);
+    if (it != ctx->fnCache.end()) {
+      vrRetain(it->second);
+      *result = it->second;
+      return VR_OK;
+    }
+  }
+
+  // Loaded WITHOUT the lock held -- fnMu is a leaf, and this call is the
+  // expensive thing we came here to avoid. Two threads racing the same
+  // uncached kernel therefore both compile it; one wins the insert below
+  // and the other adopts the winner, so callers still share one pipeline.
   VRMetalFunc *mfn = nullptr;
   if (const char *err = VegaRTMetal_loadFunction(
           &mfn, ctx->metal, functionName, data, dataLen, maxDynamicSharedBytes))
     return err;
   auto *fn = new VRFunction();
   fn->mtl = mfn;
+
+  VRFunction *loser = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(ctx->fnMu);
+    auto inserted = ctx->fnCache.emplace(key, fn);
+    if (!inserted.second) {
+      loser = fn;                  // someone else got there first
+      fn = inserted.first->second; // adopt theirs, so the handle is shared
+    }
+    vrRetain(fn); // the caller's reference; the cache keeps its own
+  }
+  // Destroyed outside the lock: ~VRFunction reaches VegaRTMetal_destroyFunction
+  // and fnMu is never held across a VegaRTMetal_* call.
+  vrRelease(loser);
+
   *result = fn;
   return VR_OK;
 }
